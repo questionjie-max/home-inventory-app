@@ -1,0 +1,439 @@
+'use strict';
+/*
+ * 放哪儿了 —— 极简家庭物品位置管理
+ * 单文件服务：Node 内置 http + node:sqlite，零第三方依赖。
+ * 数据目录（DATA_DIR）：app.db（SQLite）+ photos/（照片）
+ */
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
+
+const PORT = parseInt(process.env.PORT || '18765', 10);
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const PHOTO_DIR = path.join(DATA_DIR, 'photos');
+const APP_PASSWORD = process.env.APP_PASSWORD || '';
+const SEED_DEMO = process.env.SEED_DEMO === '1';
+const PUBLIC_DIR = path.join(__dirname, 'public');
+
+fs.mkdirSync(PHOTO_DIR, { recursive: true });
+
+// Docker 里以 root 启动时，先把 /data 属主交给 node 用户再降权运行。
+// 这样 UGOS 挂载的 ./data（通常 root 属主）也能写，且进程本体非 root。
+if (typeof process.getuid === 'function' && process.getuid() === 0 && process.env.RUN_AS) {
+  try {
+    const { execFileSync } = require('node:child_process');
+    execFileSync('chown', ['-R', process.env.RUN_AS, DATA_DIR]);
+    process.setgid(process.env.RUN_AS);
+    process.setuid(process.env.RUN_AS);
+    console.log(`[boot] dropped privileges to ${process.env.RUN_AS}`);
+  } catch (e) {
+    console.warn('[boot] could not drop privileges, continuing as root:', e.message);
+  }
+}
+
+const db = new DatabaseSync(path.join(DATA_DIR, 'app.db'));
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  CREATE TABLE IF NOT EXISTS locations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    parent_id INTEGER REFERENCES locations(id),
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+  );
+  CREATE TABLE IF NOT EXISTS items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    location_id INTEGER REFERENCES locations(id),
+    photo TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    deleted_at TEXT
+  );
+`);
+
+// ---------- 演示数据（仅 SEED_DEMO=1 且库为空时） ----------
+function seedDemo() {
+  const count = db.prepare('SELECT COUNT(*) AS c FROM locations').get().c;
+  if (count > 0) return;
+  const insLoc = db.prepare('INSERT INTO locations (name, parent_id) VALUES (?, ?)');
+  const loc = (name, parent = null) => Number(insLoc.run(name, parent).lastInsertRowid);
+  const xuanguan = loc('玄关'); const xuanguanDrawer = loc('鞋柜抽屉', xuanguan);
+  const yangtai = loc('阳台'); const yangtaiCabinet = loc('储物柜', yangtai);
+  const shufang = loc('书房'); const deskDrawer = loc('书桌抽屉', shufang);
+  const woshi = loc('卧室'); const wardrobeBox = loc('衣柜顶层箱', woshi);
+  const keting = loc('客厅'); const tvCabinet = loc('电视柜', keting);
+
+  const demoItems = [
+    ['备用钥匙', xuanguanDrawer, '🔑', '#f59e0b', '大门和车钥匙各一把'],
+    ['电钻', yangtaiCabinet, '🛠️', '#3b82f6', '电池和钻头在同一个盒子里'],
+    ['充电线一盒', deskDrawer, '🔌', '#10b981', 'Type-C 和 Lightning 都有'],
+    ['护照', wardrobeBox, '🛂', '#8b5cf6', '全家三本放一起'],
+    ['换季被子', wardrobeBox, '🛏️', '#ec4899', ''],
+    ['说明书文件夹', tvCabinet, '📁', '#f97316', '家电说明书都在这'],
+  ];
+  const insItem = db.prepare(
+    'INSERT INTO items (name, note, location_id, photo) VALUES (?, ?, ?, ?)'
+  );
+  demoItems.forEach(([name, locId, emoji, color, note], i) => {
+    const file = `demo-${i + 1}.svg`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640">` +
+      `<rect width="640" height="640" fill="${color}"/>` +
+      `<text x="320" y="360" font-size="240" text-anchor="middle">${emoji}</text></svg>`;
+    fs.writeFileSync(path.join(PHOTO_DIR, file), svg);
+    insItem.run(name, note, locId, file);
+  });
+  console.log('[seed] demo data inserted');
+}
+if (SEED_DEMO) seedDemo();
+
+// ---------- 工具 ----------
+function locationPath(id) {
+  if (!id) return '未定位置';
+  const parts = [];
+  let cur = db.prepare('SELECT id, name, parent_id FROM locations WHERE id = ?').get(id);
+  while (cur) {
+    parts.unshift(cur.name);
+    cur = cur.parent_id
+      ? db.prepare('SELECT id, name, parent_id FROM locations WHERE id = ?').get(cur.parent_id)
+      : null;
+  }
+  return parts.join(' › ');
+}
+
+function itemView(row) {
+  return {
+    id: row.id,
+    name: row.name,
+    note: row.note,
+    location_id: row.location_id,
+    location_path: locationPath(row.location_id),
+    photo_url: row.photo ? `/photos/${row.photo}` : null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    deleted_at: row.deleted_at,
+  };
+}
+
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(body);
+}
+
+function readBody(req, limit = 4 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(new Error('body too large')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readJson(req) {
+  const buf = await readBody(req);
+  if (!buf.length) return {};
+  return JSON.parse(buf.toString('utf8'));
+}
+
+// 照片以 data URL 上传（前端已压缩），落盘为文件
+function savePhoto(dataUrl) {
+  const m = /^data:image\/(jpeg|png|webp);base64,(.+)$/.exec(dataUrl || '');
+  if (!m) throw new Error('照片格式不对');
+  const ext = m[1] === 'jpeg' ? 'jpg' : m[1];
+  const buf = Buffer.from(m[2], 'base64');
+  if (buf.length > 3 * 1024 * 1024) throw new Error('照片太大');
+  const file = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+  fs.writeFileSync(path.join(PHOTO_DIR, file), buf);
+  return file;
+}
+
+// ---------- 简单家庭密码 ----------
+const AUTH_COOKIE = 'home_inv_auth';
+function authToken() {
+  return crypto.createHash('sha256').update('home-inventory:' + APP_PASSWORD).digest('hex');
+}
+function isAuthed(req) {
+  if (!APP_PASSWORD) return true;
+  const cookie = req.headers.cookie || '';
+  return cookie.split(';').some((p) => p.trim() === `${AUTH_COOKIE}=${authToken()}`);
+}
+
+// ---------- ZIP 打包（store 模式，零依赖） ----------
+const CRC_TABLE = (() => {
+  const t = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c;
+  }
+  return t;
+})();
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function makeZip(entries) {
+  // entries: [{name, data:Buffer}]
+  const chunks = [];
+  const central = [];
+  let offset = 0;
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, 'utf8');
+    const crc = crc32(e.data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6); // UTF-8 文件名
+    local.writeUInt16LE(0, 8); // store
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(e.data.length, 18);
+    local.writeUInt32LE(e.data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    chunks.push(local, nameBuf, e.data);
+
+    const cen = Buffer.alloc(46);
+    cen.writeUInt32LE(0x02014b50, 0);
+    cen.writeUInt16LE(20, 4);
+    cen.writeUInt16LE(20, 6);
+    cen.writeUInt16LE(0x0800, 8);
+    cen.writeUInt32LE(crc, 16);
+    cen.writeUInt32LE(e.data.length, 20);
+    cen.writeUInt32LE(e.data.length, 24);
+    cen.writeUInt16LE(nameBuf.length, 28);
+    cen.writeUInt32LE(offset, 42);
+    central.push(cen, nameBuf);
+    offset += local.length + nameBuf.length + e.data.length;
+  }
+  const centralBuf = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(centralBuf.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...chunks, centralBuf, end]);
+}
+
+function exportZip() {
+  const locations = db.prepare('SELECT * FROM locations ORDER BY id').all();
+  const items = db.prepare('SELECT * FROM items ORDER BY id').all()
+    .map((r) => ({ ...r, location_path: locationPath(r.location_id) }));
+  const entries = [
+    { name: 'locations.json', data: Buffer.from(JSON.stringify(locations, null, 2)) },
+    { name: 'items.json', data: Buffer.from(JSON.stringify(items, null, 2)) },
+  ];
+  // 数据库快照（VACUUM INTO 保证一致性）
+  const tmpDb = path.join(DATA_DIR, `.export-${Date.now()}.db`);
+  db.exec(`VACUUM INTO '${tmpDb.replace(/'/g, "''")}'`);
+  entries.push({ name: 'app.db', data: fs.readFileSync(tmpDb) });
+  fs.unlinkSync(tmpDb);
+  for (const f of fs.readdirSync(PHOTO_DIR)) {
+    entries.push({ name: `photos/${f}`, data: fs.readFileSync(path.join(PHOTO_DIR, f)) });
+  }
+  return makeZip(entries);
+}
+
+// ---------- 路由 ----------
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.jpg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+};
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    const pathname = url.pathname;
+
+    // 登录
+    if (pathname === '/api/login' && req.method === 'POST') {
+      const { password } = await readJson(req);
+      if (!APP_PASSWORD || password === APP_PASSWORD) {
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Set-Cookie': `${AUTH_COOKIE}=${authToken()}; Path=/; HttpOnly; Max-Age=${365 * 24 * 3600}; SameSite=Lax`,
+        });
+        return res.end(JSON.stringify({ ok: true }));
+      }
+      return sendJson(res, 401, { error: '密码不对' });
+    }
+    if (pathname === '/api/me') {
+      return sendJson(res, 200, { auth_required: !!APP_PASSWORD, authed: isAuthed(req) });
+    }
+    if (!isAuthed(req)) {
+      if (pathname.startsWith('/api/') || pathname.startsWith('/photos/')) {
+        return sendJson(res, 401, { error: '需要先输入家庭密码' });
+      }
+      // 页面本身放行，前端会弹密码框
+    }
+
+    // ---- API ----
+    if (pathname === '/api/locations' && req.method === 'GET') {
+      const rows = db.prepare('SELECT * FROM locations ORDER BY parent_id IS NOT NULL, id').all();
+      const counts = {};
+      for (const r of db.prepare(
+        'SELECT location_id, COUNT(*) AS c FROM items WHERE deleted_at IS NULL GROUP BY location_id'
+      ).all()) counts[r.location_id] = r.c;
+      return sendJson(res, 200, rows.map((r) => ({
+        ...r,
+        path: locationPath(r.id),
+        item_count: counts[r.id] || 0,
+      })));
+    }
+
+    if (pathname === '/api/locations' && req.method === 'POST') {
+      const { name, parent_id } = await readJson(req);
+      if (!name || !String(name).trim()) return sendJson(res, 400, { error: '位置名字不能为空' });
+      let parentId = parent_id || null;
+      if (parentId) {
+        const parent = db.prepare('SELECT * FROM locations WHERE id = ?').get(parentId);
+        if (!parent) return sendJson(res, 400, { error: '上级位置不存在' });
+        if (parent.parent_id) return sendJson(res, 400, { error: '位置最多两级' });
+      }
+      const dup = db.prepare(
+        'SELECT id FROM locations WHERE name = ? AND parent_id IS ?'
+      ).get(String(name).trim(), parentId);
+      if (dup) return sendJson(res, 200, { id: dup.id, path: locationPath(dup.id), existed: true });
+      const info = db.prepare('INSERT INTO locations (name, parent_id) VALUES (?, ?)')
+        .run(String(name).trim(), parentId);
+      const id = Number(info.lastInsertRowid);
+      return sendJson(res, 201, { id, path: locationPath(id) });
+    }
+
+    const locDel = /^\/api\/locations\/(\d+)$/.exec(pathname);
+    if (locDel && req.method === 'DELETE') {
+      const id = Number(locDel[1]);
+      const child = db.prepare('SELECT COUNT(*) AS c FROM locations WHERE parent_id = ?').get(id).c;
+      const itemCount = db.prepare(
+        'SELECT COUNT(*) AS c FROM items WHERE location_id = ? AND deleted_at IS NULL'
+      ).get(id).c;
+      if (child > 0 || itemCount > 0) {
+        return sendJson(res, 400, { error: '这个位置下面还有东西，先挪走再删' });
+      }
+      db.prepare('DELETE FROM locations WHERE id = ?').run(id);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (pathname === '/api/items' && req.method === 'GET') {
+      const q = (url.searchParams.get('q') || '').trim();
+      const locationId = url.searchParams.get('location_id');
+      const trash = url.searchParams.get('trash') === '1';
+      let rows = db.prepare(
+        `SELECT * FROM items WHERE deleted_at IS ${trash ? 'NOT NULL' : 'NULL'}
+         ORDER BY updated_at DESC, id DESC`
+      ).all();
+      if (locationId) rows = rows.filter((r) => String(r.location_id) === String(locationId));
+      if (q) {
+        const kw = q.toLowerCase();
+        rows = rows.filter((r) =>
+          r.name.toLowerCase().includes(kw) ||
+          (r.note || '').toLowerCase().includes(kw) ||
+          locationPath(r.location_id).toLowerCase().includes(kw));
+      }
+      return sendJson(res, 200, rows.map(itemView));
+    }
+
+    if (pathname === '/api/items' && req.method === 'POST') {
+      const body = await readJson(req);
+      if (!body.name || !String(body.name).trim()) {
+        return sendJson(res, 400, { error: '给它起个名字吧' });
+      }
+      const photo = body.photo_data_url ? savePhoto(body.photo_data_url) : null;
+      const info = db.prepare(
+        'INSERT INTO items (name, note, location_id, photo) VALUES (?, ?, ?, ?)'
+      ).run(String(body.name).trim(), String(body.note || '').trim(), body.location_id || null, photo);
+      const row = db.prepare('SELECT * FROM items WHERE id = ?').get(Number(info.lastInsertRowid));
+      return sendJson(res, 201, itemView(row));
+    }
+
+    const itemMatch = /^\/api\/items\/(\d+)(\/restore)?$/.exec(pathname);
+    if (itemMatch) {
+      const id = Number(itemMatch[1]);
+      const row = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
+      if (!row) return sendJson(res, 404, { error: '没找到这件东西' });
+      if (itemMatch[2] === '/restore' && req.method === 'POST') {
+        db.prepare("UPDATE items SET deleted_at = NULL, updated_at = datetime('now','localtime') WHERE id = ?").run(id);
+        return sendJson(res, 200, itemView(db.prepare('SELECT * FROM items WHERE id = ?').get(id)));
+      }
+      if (req.method === 'PATCH') {
+        const body = await readJson(req);
+        const name = body.name !== undefined ? String(body.name).trim() : row.name;
+        if (!name) return sendJson(res, 400, { error: '名字不能为空' });
+        const note = body.note !== undefined ? String(body.note).trim() : row.note;
+        const locId = body.location_id !== undefined ? (body.location_id || null) : row.location_id;
+        let photo = row.photo;
+        if (body.photo_data_url) photo = savePhoto(body.photo_data_url);
+        db.prepare(
+          "UPDATE items SET name = ?, note = ?, location_id = ?, photo = ?, updated_at = datetime('now','localtime') WHERE id = ?"
+        ).run(name, note, locId, photo, id);
+        return sendJson(res, 200, itemView(db.prepare('SELECT * FROM items WHERE id = ?').get(id)));
+      }
+      if (req.method === 'DELETE') {
+        if (url.searchParams.get('permanent') === '1') {
+          db.prepare('DELETE FROM items WHERE id = ?').run(id);
+          if (row.photo) fs.rmSync(path.join(PHOTO_DIR, row.photo), { force: true });
+        } else {
+          db.prepare("UPDATE items SET deleted_at = datetime('now','localtime') WHERE id = ?").run(id);
+        }
+        return sendJson(res, 200, { ok: true });
+      }
+    }
+
+    if (pathname === '/api/export' && req.method === 'GET') {
+      const zip = exportZip();
+      const stamp = new Date().toISOString().slice(0, 10);
+      res.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Disposition': `attachment; filename="home-inventory-${stamp}.zip"`,
+      });
+      return res.end(zip);
+    }
+
+    // ---- 照片 ----
+    if (pathname.startsWith('/photos/')) {
+      const file = path.basename(decodeURIComponent(pathname.slice('/photos/'.length)));
+      const full = path.join(PHOTO_DIR, file);
+      if (!fs.existsSync(full)) { res.writeHead(404); return res.end('not found'); }
+      res.writeHead(200, {
+        'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
+        'Cache-Control': 'private, max-age=86400',
+      });
+      return fs.createReadStream(full).pipe(res);
+    }
+
+    // ---- 静态前端 ----
+    const fileName = pathname === '/' ? 'index.html' : pathname.slice(1);
+    const full = path.join(PUBLIC_DIR, fileName);
+    if (!full.startsWith(PUBLIC_DIR) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('页面不存在');
+    }
+    res.writeHead(200, {
+      'Content-Type': MIME[path.extname(full).toLowerCase()] || 'application/octet-stream',
+      'Cache-Control': 'no-cache',
+    });
+    return fs.createReadStream(full).pipe(res);
+  } catch (e) {
+    console.error(e);
+    return sendJson(res, 500, { error: e.message || '服务器出错了' });
+  }
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`[boot] 放哪儿了 listening on http://0.0.0.0:${PORT}  data=${DATA_DIR}` +
+    (APP_PASSWORD ? '  (家庭密码已开启)' : '  (免密，局域网模式)'));
+});

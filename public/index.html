@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2563eb">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="放哪儿了">
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/icon.svg">
+<title>放哪儿了</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: #f6f7f9; color: #1a1a1a; padding-bottom: 110px;
+  }
+  header {
+    position: sticky; top: 0; z-index: 10; background: #fff;
+    padding: calc(14px + env(safe-area-inset-top)) 16px 12px;
+    border-bottom: 1px solid #e8eaed;
+  }
+  h1 { font-size: 22px; margin: 0 0 12px; }
+  .search {
+    width: 100%; font-size: 18px; padding: 14px 16px; border: 2px solid #dbe2ea;
+    border-radius: 14px; outline: none; background: #f6f7f9;
+  }
+  .search:focus { border-color: #2563eb; background: #fff; }
+  .tabs { display: flex; gap: 8px; margin-top: 12px; }
+  .tab {
+    flex: 1; padding: 10px; font-size: 16px; border: none; border-radius: 10px;
+    background: #eef1f5; color: #555; cursor: pointer;
+  }
+  .tab.active { background: #2563eb; color: #fff; font-weight: 600; }
+  main { padding: 16px; max-width: 640px; margin: 0 auto; }
+  .section-title { font-size: 15px; color: #888; margin: 4px 2px 12px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .card {
+    background: #fff; border-radius: 16px; overflow: hidden; cursor: pointer;
+    box-shadow: 0 1px 4px rgba(0,0,0,.06); border: none; text-align: left; padding: 0;
+    font-family: inherit;
+  }
+  .card img, .card .no-photo {
+    width: 100%; aspect-ratio: 1; object-fit: cover; display: block; background: #eef1f5;
+  }
+  .card .no-photo {
+    display: flex; align-items: center; justify-content: center; font-size: 52px;
+  }
+  .card .body { padding: 10px 12px 12px; }
+  .card .name { font-size: 17px; font-weight: 600; margin-bottom: 4px; word-break: break-all; }
+  .card .loc { font-size: 14px; color: #2563eb; }
+  .empty { text-align: center; color: #999; padding: 48px 20px; font-size: 16px; line-height: 1.7; }
+  .big-add {
+    position: fixed; left: 16px; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom));
+    max-width: 608px; margin: 0 auto; padding: 18px; font-size: 20px; font-weight: 700;
+    background: #2563eb; color: #fff; border: none; border-radius: 16px; cursor: pointer;
+    box-shadow: 0 6px 20px rgba(37,99,235,.35); z-index: 20;
+  }
+  .big-add:active { background: #1d4ed8; }
+  /* 位置列表 */
+  .loc-room { background: #fff; border-radius: 16px; margin-bottom: 12px; overflow: hidden;
+    box-shadow: 0 1px 4px rgba(0,0,0,.06); }
+  .loc-row {
+    display: flex; align-items: center; gap: 8px; width: 100%; padding: 16px;
+    background: none; border: none; font-size: 17px; font-family: inherit; cursor: pointer;
+    text-align: left;
+  }
+  .loc-row.child { padding-left: 40px; border-top: 1px solid #f0f2f5; font-size: 16px; }
+  .loc-row .count { margin-left: auto; color: #999; font-size: 14px; }
+  .loc-row .arrow { color: #ccc; }
+  .add-loc-btn {
+    width: 100%; padding: 16px; font-size: 17px; border: 2px dashed #c7d2e0; border-radius: 16px;
+    background: none; color: #2563eb; cursor: pointer; font-family: inherit;
+  }
+  /* 底部弹层 */
+  .sheet-mask {
+    position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 30; display: none;
+  }
+  .sheet-mask.open { display: block; }
+  .sheet {
+    position: absolute; left: 0; right: 0; bottom: 0; background: #fff;
+    border-radius: 20px 20px 0 0; padding: 20px 16px calc(20px + env(safe-area-inset-bottom));
+    max-height: 92vh; overflow-y: auto; max-width: 640px; margin: 0 auto;
+  }
+  .sheet h2 { margin: 0 0 16px; font-size: 20px; }
+  .field { margin-bottom: 16px; }
+  .field label { display: block; font-size: 15px; color: #666; margin-bottom: 8px; }
+  .field input[type=text], .field select, .field textarea {
+    width: 100%; font-size: 18px; padding: 14px; border: 2px solid #dbe2ea;
+    border-radius: 12px; outline: none; font-family: inherit; background: #fff;
+  }
+  .field input:focus, .field select:focus, .field textarea:focus { border-color: #2563eb; }
+  .photo-pick {
+    width: 100%; aspect-ratio: 4/3; border: 2px dashed #c7d2e0; border-radius: 16px;
+    background: #f6f7f9; font-size: 18px; color: #2563eb; cursor: pointer; font-family: inherit;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+    overflow: hidden; padding: 0;
+  }
+  .photo-pick img { width: 100%; height: 100%; object-fit: cover; }
+  .photo-pick .cam { font-size: 44px; }
+  .row-btns { display: flex; gap: 10px; margin-top: 8px; }
+  .btn {
+    flex: 1; padding: 16px; font-size: 18px; font-weight: 600; border: none;
+    border-radius: 14px; cursor: pointer; font-family: inherit;
+  }
+  .btn-primary { background: #2563eb; color: #fff; }
+  .btn-ghost { background: #eef1f5; color: #333; }
+  .btn-danger { background: #fee2e2; color: #dc2626; }
+  .btn:disabled { opacity: .5; }
+  .detail-photo { width: 100%; aspect-ratio: 4/3; object-fit: cover; border-radius: 16px; margin-bottom: 16px; background:#eef1f5; }
+  .detail-loc { font-size: 18px; color: #2563eb; font-weight: 600; margin-bottom: 16px; }
+  .toast {
+    position: fixed; left: 50%; bottom: 110px; transform: translateX(-50%);
+    background: rgba(0,0,0,.85); color: #fff; padding: 12px 20px; border-radius: 12px;
+    font-size: 16px; z-index: 50; display: none; max-width: 90vw; text-align: center;
+  }
+  .footer-link { text-align: center; margin-top: 28px; }
+  .footer-link a, .footer-link button {
+    color: #999; font-size: 14px; background: none; border: none; cursor: pointer;
+    text-decoration: underline; font-family: inherit; margin: 0 10px;
+  }
+  .login-box { max-width: 400px; margin: 80px auto; padding: 24px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🏠 放哪儿了</h1>
+  <input id="search" class="search" type="search" placeholder="🔍 搜一下：电钻、钥匙、护照…" autocomplete="off">
+  <div class="tabs">
+    <button class="tab active" id="tab-items">找东西</button>
+    <button class="tab" id="tab-locations">位置</button>
+    <button class="tab" id="tab-trash">回收站</button>
+  </div>
+</header>
+
+<main id="main"></main>
+
+<button class="big-add" id="btn-add">＋ 记一件</button>
+
+<!-- 录入 / 编辑弹层 -->
+<div class="sheet-mask" id="sheet-mask">
+  <div class="sheet" id="sheet"></div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>
