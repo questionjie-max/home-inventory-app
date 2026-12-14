@@ -93,3 +93,49 @@ Playwright（390×844，演示库）走查：
 - 位置删除仍没有 UI 入口（v0.1 也没有）；API 已具备，避免误删先不放。
 
 ---
+
+## 第 3 块：物品扩展字段 + 标签
+
+状态：**完成**
+
+### 改动
+
+- 后端
+  - `POST/PATCH /api/items` 接受 `brand/model/price/tags`；`tags` 支持 id、名字或 `{id,name}`，不存在的名字自动建标签；整体替换。
+  - `GET /api/tags`（含非删除物品数）、`POST /api/tags`、`DELETE /api/tags/:id`。
+  - `POST/DELETE /api/items/:id/tags`（单个打/去标签）。
+  - `GET /api/items?tag=` 筛选；搜索命中品牌、型号、标签名（此前已有名字/备注/位置）。
+  - 标签变化写 `updated` 事件。
+- 前端
+  - 录入/详情表单把品牌、型号、价格、标签、备注收进折叠的「更多信息」；标签支持多选与输入框快速新建（新建后自动选中）。
+  - 新增「标签」页：标签列表 + 物品数 + 删除；点标签筛选物品，列表标题显示 `#标签 里有 N 件`。
+  - 物品卡片显示标签小徽章。
+  - 顶部标签栏改为可横向滚动，为后续统计/图谱页留位。
+
+### 证据
+
+API：
+
+```
+POST /api/items {name:华为手机, brand:华为, model:Mate 60, price:5999, tags:[手机,数码], location_id:6}
+→ 201，tags 返回 [{id:1,手机},{id:2,数码}]
+GET /api/tags → 手机 1 件、数码 1 件
+GET /api/items?q=华为     → 命中（品牌）
+GET /api/items?q=数码     → 命中（标签名）
+GET /api/items?tag=1      → 华为手机
+POST /api/tags {冬衣} → id=3；POST /api/items/7/tags {tag_id:3} 成功；DELETE 后 tags 恢复为 手机/数码
+```
+
+UI（Playwright 390×844）：
+
+- 录入「索尼耳机」展开更多信息，填品牌/型号/价格，勾「手机」并新建「音频」→ 新建标签自动选中；截图 `/tmp/pw-add-more.png`。
+- 标签页显示 手机 2 件 / 数码 1 件 / 音频 1 件；截图 `/tmp/pw-tags.png`。
+- 点「音频」→ 标题 `#音频 里有 1 件`；打开详情 → 品牌/型号/价格回显；改价 1999 保存，API 复查为 1999。
+- 无 pageerror，`node --check` 通过。
+
+### 未验证 / 已知
+
+- 标签重命名未做（方案只要求增删）。
+- 标签删除直接生效，确认框提示“物品不会被删，只去掉标签”。
+
+---

@@ -27,10 +27,11 @@
     border-radius: 14px; outline: none; background: #f6f7f9;
   }
   .search:focus { border-color: #2563eb; background: #fff; }
-  .tabs { display: flex; gap: 8px; margin-top: 12px; }
+  .tabs { display: flex; gap: 8px; margin-top: 12px; overflow-x: auto; scrollbar-width: none; }
+  .tabs::-webkit-scrollbar { display: none; }
   .tab {
-    flex: 1; padding: 10px; font-size: 16px; border: none; border-radius: 10px;
-    background: #eef1f5; color: #555; cursor: pointer;
+    flex: 0 0 auto; padding: 10px 14px; font-size: 16px; border: none; border-radius: 10px;
+    background: #eef1f5; color: #555; cursor: pointer; white-space: nowrap;
   }
   .tab.active { background: #2563eb; color: #fff; font-weight: 600; }
   main { padding: 16px; max-width: 640px; margin: 0 auto; }
@@ -159,15 +160,47 @@
   .pick-row .loc-thumb { width: 48px; height: 48px; font-size: 22px; }
   .pick-row .pick-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pick-row .arrow { color: #ccc; font-size: 20px; }
+  /* v0.2 更多信息 / 标签 */
+  .more { margin: 4px 0 16px; border: 1px solid #e8eaed; border-radius: 14px; padding: 0 12px; }
+  .more summary { padding: 14px 2px; cursor: pointer; font-size: 16px; color: #2563eb;
+    list-style: none; }
+  .more summary::-webkit-details-marker { display: none; }
+  .more summary::after { content: '＋'; float: right; color: #999; }
+  .more[open] summary::after { content: '－'; }
+  .more .field:first-of-type { margin-top: 4px; }
+  .tag-picker { display: flex; flex-wrap: wrap; gap: 8px; }
+  .tag-chip { padding: 8px 12px; border-radius: 999px; border: 1px solid #dbe2ea; background: #fff;
+    color: #444; font-size: 15px; font-family: inherit; cursor: pointer; }
+  .tag-chip.on { background: #2563eb; border-color: #2563eb; color: #fff; }
+  .tag-new { display: flex; gap: 6px; width: 100%; margin-top: 2px; }
+  .tag-new input { flex: 1; font-size: 15px; padding: 8px 10px; border: 1px solid #dbe2ea;
+    border-radius: 10px; font-family: inherit; outline: none; }
+  .tag-new-btn { padding: 8px 14px; border: none; border-radius: 10px; background: #eef1f5;
+    color: #2563eb; font-size: 16px; cursor: pointer; font-family: inherit; }
+  .mini-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+  .mini-tags span { font-size: 12px; color: #6b7280; background: #f1f3f6; border-radius: 999px;
+    padding: 2px 8px; }
+  .tag-row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 14px 16px;
+    background: #fff; border: none; border-radius: 14px; font-family: inherit;
+    font-size: 17px; color: #1a1a1a; cursor: pointer; text-align: left;
+    box-shadow: 0 1px 4px rgba(0,0,0,.06); }
+  .tag-row-wrap { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .tag-row-wrap .tag-row { flex: 1; }
+  .tag-row .tag-hash { width: 34px; height: 34px; border-radius: 10px; background: #eef2ff;
+    color: #2563eb; display: flex; align-items: center; justify-content: center; font-weight: 700; }
+  .tag-row .count { margin-left: auto; color: #999; font-size: 14px; }
+  .tag-del { background: #fff; border: none; border-radius: 12px; color: #bbb; font-size: 17px;
+    cursor: pointer; font-family: inherit; padding: 14px 12px; box-shadow: 0 1px 4px rgba(0,0,0,.06); }
 </style>
 </head>
 <body>
 <header>
   <h1>🏠 放哪儿了</h1>
   <input id="search" class="search" type="search" placeholder="🔍 搜一下：电钻、钥匙、护照…" autocomplete="off">
-  <div class="tabs">
+  <div class="tabs" id="tabs">
     <button class="tab active" id="tab-items">找东西</button>
     <button class="tab" id="tab-locations">位置</button>
+    <button class="tab" id="tab-tags">标签</button>
     <button class="tab" id="tab-trash">回收站</button>
   </div>
 </header>

@@ -5,8 +5,10 @@ const sheetMask = $('#sheet-mask');
 const sheet = $('#sheet');
 
 let locations = [];
-let currentTab = 'items'; // items | locations | trash（后续加 tags | stats | graph）
+let allTags = [];
+let currentTab = 'items'; // items | locations | tags | trash（后续加 stats | graph）
 let filterLocationId = null;
+let filterTagId = null;
 
 function toast(msg) {
   const t = $('#toast');
@@ -33,6 +35,10 @@ function esc(s) {
 
 async function loadLocations() {
   locations = await api('/api/locations');
+}
+
+async function loadTags() {
+  allTags = await api('/api/tags');
 }
 
 function locById(id) {
@@ -124,6 +130,44 @@ function bindPhotoPicker(initialDataUrl, existingUrl) {
     get dataUrl() { return dataUrl; },
     get remove() { return remove; },
   };
+}
+
+// 标签多选（含快速新建），返回当前选中的 id 数组
+function mountTagPicker(container, selectedIds, onChange) {
+  const selected = new Set((selectedIds || []).map(String));
+  const draw = () => {
+    container.innerHTML = allTags.map((t) =>
+      `<button type="button" class="tag-chip ${selected.has(String(t.id)) ? 'on' : ''}" data-tag-id="${t.id}">#${esc(t.name)}</button>`
+    ).join('') + `
+      <div class="tag-new">
+        <input type="text" class="tag-new-input" placeholder="新建标签，如：手机" autocomplete="off">
+        <button type="button" class="tag-new-btn">＋</button>
+      </div>`;
+  };
+  container.addEventListener('click', async (e) => {
+    const chip = e.target.closest('[data-tag-id]');
+    if (chip) {
+      const id = chip.dataset.tagId;
+      if (selected.has(id)) selected.delete(id); else selected.add(id);
+      draw();
+      if (onChange) onChange();
+      return;
+    }
+    if (e.target.closest('.tag-new-btn')) {
+      const input = container.querySelector('.tag-new-input');
+      const name = input.value.trim();
+      if (!name) return;
+      try {
+        const tag = await api('/api/tags', { method: 'POST', body: JSON.stringify({ name }) });
+        await loadTags();
+        selected.add(String(tag.id));
+        draw();
+        if (onChange) onChange();
+      } catch (err) { toast(err.message); }
+    }
+  });
+  draw();
+  return { get: () => [...selected].map(Number) };
 }
 
 // ---------- 位置：新建 / 编辑 ----------
@@ -255,6 +299,7 @@ async function renderItems() {
   const params = new URLSearchParams();
   if (q) params.set('q', q);
   if (filterLocationId) params.set('location_id', filterLocationId);
+  if (filterTagId) params.set('tag', filterTagId);
   if (currentTab === 'trash') params.set('trash', '1');
   const items = await api('/api/items?' + params.toString());
 
@@ -264,6 +309,9 @@ async function renderItems() {
   else if (filterLocationId) {
     const loc = locById(filterLocationId);
     title = `${loc ? loc.path : ''} 里有 ${items.length} 件`;
+  } else if (filterTagId) {
+    const tag = allTags.find((t) => String(t.id) === String(filterTagId));
+    title = `#${tag ? tag.name : ''} 里有 ${items.length} 件`;
   } else title = items.length ? '最近记的' : '';
 
   if (!items.length) {
@@ -278,22 +326,24 @@ async function renderItems() {
     return;
   }
   main.innerHTML =
-    `<div class="section-title">${esc(title)}${filterLocationId ? ` <button class="link-btn" id="clear-loc-filter">看全部</button>` : ''}</div><div class="grid">` +
+    `<div class="section-title">${esc(title)}${filterLocationId || filterTagId ? ` <button class="link-btn" id="clear-filters">看全部</button>` : ''}</div><div class="grid">` +
     items.map((it) => `
       <button class="card" data-item="${it.id}">
         ${it.photo_url ? `<img src="${it.photo_url}" alt="">` : '<div class="no-photo">📦</div>'}
         <div class="body">
           <div class="name">${esc(it.name)}</div>
           <div class="loc">📍 ${esc(it.location_path)}</div>
+          ${it.tags && it.tags.length ? `<div class="mini-tags">${it.tags.map((t) => `<span>#${esc(t.name)}</span>`).join('')}</div>` : ''}
         </div>
       </button>`).join('') +
     '</div>' + footerHtml();
   main.querySelectorAll('[data-item]').forEach((el) =>
     el.addEventListener('click', () => openDetail(items.find((i) => i.id == el.dataset.item))));
-  const clearBtn = $('#clear-loc-filter');
+  const clearBtn = $('#clear-filters');
   if (clearBtn) clearBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     filterLocationId = null;
+    filterTagId = null;
     renderItems();
   });
   bindFooter();
@@ -366,13 +416,46 @@ function renderLocations() {
 }
 
 async function render() {
-  await loadLocations();
+  await Promise.all([loadLocations(), loadTags()]);
   if (currentTab === 'locations') renderLocations();
+  else if (currentTab === 'tags') renderTags();
   else await renderItems();
 }
 
+// ---------- 标签页 ----------
+function renderTags() {
+  if (!allTags.length) {
+    main.innerHTML = `<div class="empty">还没有标签<br>录入物品时展开「更多信息」就能加，比如「冬衣」「证件」「线材」</div>`;
+    return;
+  }
+  main.innerHTML =
+    '<div class="section-title">点一个标签，看有哪些东西</div>' +
+    allTags.map((t) => `
+      <div class="tag-row-wrap">
+        <button class="tag-row" data-tag="${t.id}">
+          <span class="tag-hash">#</span><span>${esc(t.name)}</span>
+          <span class="count">${t.item_count} 件</span>
+        </button>
+        <button class="tag-del" data-del-tag="${t.id}" data-name="${esc(t.name)}" title="删除标签">✕</button>
+      </div>`).join('');
+  main.querySelectorAll('[data-tag]').forEach((el) => el.addEventListener('click', () => {
+    filterTagId = Number(el.dataset.tag);
+    filterLocationId = null;
+    switchTab('items');
+  }));
+  main.querySelectorAll('[data-del-tag]').forEach((el) => el.addEventListener('click', async () => {
+    if (!confirm(`删除标签「${el.dataset.name}」？物品不会被删，只是去掉这个标签。`)) return;
+    try {
+      await api(`/api/tags/${el.dataset.delTag}`, { method: 'DELETE' });
+      await loadTags();
+      toast('标签已删除');
+      renderTags();
+    } catch (err) { toast(err.message); }
+  }));
+}
+
 function syncTabs() {
-  for (const t of ['items', 'locations', 'trash']) {
+  for (const t of ['items', 'locations', 'tags', 'trash']) {
     const el = $('#tab-' + t);
     if (el) el.classList.toggle('active', t === currentTab);
   }
@@ -386,8 +469,13 @@ function switchTab(tab) {
   render().catch((e) => toast(e.message));
 }
 
-$('#tab-items').addEventListener('click', () => { filterLocationId = null; switchTab('items'); });
+$('#tab-items').addEventListener('click', () => {
+  filterLocationId = null;
+  filterTagId = null;
+  switchTab('items');
+});
 $('#tab-locations').addEventListener('click', () => switchTab('locations'));
+$('#tab-tags').addEventListener('click', () => { filterTagId = null; switchTab('tags'); });
 $('#tab-trash').addEventListener('click', () => switchTab('trash'));
 
 let searchTimer;
@@ -404,11 +492,18 @@ function openAdd(init = {}) {
   let photoDataUrl = init.photoDataUrl || null;
   let locId = init.locationId !== undefined ? init.locationId : (localStorage.getItem('last_location_id') || '');
   if (locId && !locById(locId)) locId = '';
+  let moreOpen = !!init.moreOpen;
+  let tagState = null;
   const snapshot = () => ({
     name: $('#item-name') ? $('#item-name').value : (init.name || ''),
     note: $('#item-note') ? $('#item-note').value : (init.note || ''),
+    brand: $('#item-brand') ? $('#item-brand').value : (init.brand || ''),
+    model: $('#item-model') ? $('#item-model').value : (init.model || ''),
+    price: $('#item-price') ? $('#item-price').value : (init.price ?? ''),
     photoDataUrl,
     locationId: locId,
+    tagIds: tagState ? tagState.get() : (init.tagIds || []),
+    moreOpen,
   });
 
   openSheet(`
@@ -429,17 +524,37 @@ function openAdd(init = {}) {
         <span class="arrow">›</span>
       </button>
     </div>
-    <div class="field">
-      <label>备注（可空）</label>
-      <input type="text" id="item-note" value="${esc(init.note || '')}" placeholder="比如：和电池放一起" autocomplete="off">
-    </div>
+    <details class="more" id="more-box" ${moreOpen ? 'open' : ''}>
+      <summary>更多信息（品牌 / 型号 / 价格 / 标签 / 备注）</summary>
+      <div class="field">
+        <label>品牌（可空）</label>
+        <input type="text" id="item-brand" value="${esc(init.brand || '')}" placeholder="比如：华为" autocomplete="off">
+      </div>
+      <div class="field">
+        <label>型号（可空）</label>
+        <input type="text" id="item-model" value="${esc(init.model || '')}" placeholder="比如：Mate 60" autocomplete="off">
+      </div>
+      <div class="field">
+        <label>价格（元，可空）</label>
+        <input type="text" id="item-price" inputmode="decimal" value="${esc(init.price ?? '')}" placeholder="比如：5999" autocomplete="off">
+      </div>
+      <div class="field">
+        <label>标签</label>
+        <div class="tag-picker" id="add-tags"></div>
+      </div>
+      <div class="field">
+        <label>备注（可空）</label>
+        <input type="text" id="item-note" value="${esc(init.note || '')}" placeholder="比如：和电池放一起" autocomplete="off">
+      </div>
+    </details>
     <div class="row-btns">
       <button class="btn btn-ghost" id="add-cancel">取消</button>
       <button class="btn btn-primary" id="add-save">记好了</button>
     </div>`);
 
   const photoState = bindPhotoPicker2(photoDataUrl);
-  // photoState 在重开弹层时用 keep.photoDataUrl 保留
+  tagState = mountTagPicker($('#add-tags'), init.tagIds || []);
+  $('#more-box').addEventListener('toggle', () => { moreOpen = $('#more-box').open; });
 
   $('#add-pick-loc').addEventListener('click', () => {
     const keep = snapshot();
@@ -455,7 +570,6 @@ function openAdd(init = {}) {
   $('#add-save').addEventListener('click', async (e) => {
     const name = $('#item-name').value.trim();
     if (!name) return toast('先给它起个名字');
-    const finalLoc = locId;
     e.target.disabled = true;
     try {
       await api('/api/items', {
@@ -463,14 +577,19 @@ function openAdd(init = {}) {
         body: JSON.stringify({
           name,
           note: $('#item-note').value.trim(),
-          location_id: finalLoc ? Number(finalLoc) : null,
+          brand: $('#item-brand').value.trim(),
+          model: $('#item-model').value.trim(),
+          price: $('#item-price').value.trim() === '' ? null : Number($('#item-price').value.trim()),
+          tags: tagState.get(),
+          location_id: locId ? Number(locId) : null,
           photo_data_url: photoState.get(),
         }),
       });
-      if (finalLoc) localStorage.setItem('last_location_id', finalLoc);
+      if (locId) localStorage.setItem('last_location_id', locId);
       closeSheet();
       toast(`记好了：${name}`);
       filterLocationId = null;
+      filterTagId = null;
       switchTab('items');
     } catch (err) {
       e.target.disabled = false;
@@ -509,12 +628,32 @@ function openDetail(item, draft = null) {
     name: item.name,
     note: item.note,
     location_id: item.location_id,
+    brand: item.brand || '',
+    model: item.model || '',
+    price: item.price === null || item.price === undefined ? '' : item.price,
+    tagIds: (item.tags || []).map((t) => t.id),
+    moreOpen: !!(item.brand || item.model || item.price != null ||
+      (item.tags && item.tags.length) || item.note),
   };
+  let moreOpen = !!cur.moreOpen;
+  let tagState = null;
+  const snap = () => ({
+    name: $('#d-name') ? $('#d-name').value : cur.name,
+    note: $('#d-note') ? $('#d-note').value : cur.note,
+    brand: $('#d-brand') ? $('#d-brand').value : cur.brand,
+    model: $('#d-model') ? $('#d-model').value : cur.model,
+    price: $('#d-price') ? $('#d-price').value : cur.price,
+    location_id: cur.location_id,
+    tagIds: tagState ? tagState.get() : cur.tagIds,
+    moreOpen,
+  });
+
   openSheet(`
     ${item.photo_url ? `<img class="detail-photo" src="${item.photo_url}" alt="">` : ''}
     <h2>${esc(item.name)}</h2>
     ${inTrash ? `
       <div class="detail-loc">📍 ${esc(item.location_path)}</div>
+      ${item.tags && item.tags.length ? `<div class="mini-tags" style="margin-bottom:16px;">${item.tags.map((t) => `<span>#${esc(t.name)}</span>`).join('')}</div>` : ''}
       <div class="row-btns">
         <button class="btn btn-ghost" id="d-close">关闭</button>
         <button class="btn btn-primary" id="d-restore">恢复</button>
@@ -532,10 +671,29 @@ function openDetail(item, draft = null) {
           <span class="arrow">›</span>
         </button>
       </div>
-      <div class="field">
-        <label>备注</label>
-        <input type="text" id="d-note" value="${esc(cur.note)}" autocomplete="off">
-      </div>
+      <details class="more" id="d-more" ${moreOpen ? 'open' : ''}>
+        <summary>更多信息（品牌 / 型号 / 价格 / 标签 / 备注）</summary>
+        <div class="field">
+          <label>品牌（可空）</label>
+          <input type="text" id="d-brand" value="${esc(cur.brand || '')}" autocomplete="off">
+        </div>
+        <div class="field">
+          <label>型号（可空）</label>
+          <input type="text" id="d-model" value="${esc(cur.model || '')}" autocomplete="off">
+        </div>
+        <div class="field">
+          <label>价格（元，可空）</label>
+          <input type="text" id="d-price" inputmode="decimal" value="${esc(cur.price ?? '')}" autocomplete="off">
+        </div>
+        <div class="field">
+          <label>标签</label>
+          <div class="tag-picker" id="d-tags"></div>
+        </div>
+        <div class="field">
+          <label>备注</label>
+          <input type="text" id="d-note" value="${esc(cur.note || '')}" autocomplete="off">
+        </div>
+      </details>
       <div class="row-btns">
         <button class="btn btn-danger" id="d-delete">删除</button>
         <button class="btn btn-ghost" id="d-close">关闭</button>
@@ -554,20 +712,28 @@ function openDetail(item, draft = null) {
     });
     return;
   }
+  tagState = mountTagPicker($('#d-tags'), cur.tagIds || []);
+  $('#d-more').addEventListener('toggle', () => { moreOpen = $('#d-more').open; });
   $('#d-pick-loc').addEventListener('click', () => {
-    const keep = { name: $('#d-name').value, note: $('#d-note').value, location_id: cur.location_id };
+    const keep = snap();
     openLocationPicker({
       currentId: cur.location_id,
-      onPick: (id) => { keep.location_id = id; openDetail(item, keep); },
+      onPick: (id) => { openDetail(item, { ...keep, location_id: id }); },
+      onCancel: () => openDetail(item, keep),
     });
   });
   $('#d-save').addEventListener('click', async () => {
     try {
+      const now = snap();
       await api(`/api/items/${item.id}`, {
         method: 'PATCH',
         body: JSON.stringify({
-          name: $('#d-name').value.trim(),
-          note: $('#d-note').value.trim(),
+          name: now.name.trim(),
+          note: now.note.trim(),
+          brand: now.brand.trim(),
+          model: now.model.trim(),
+          price: String(now.price).trim() === '' ? null : Number(now.price),
+          tags: tagState.get(),
           location_id: cur.location_id ? Number(cur.location_id) : null,
         }),
       });

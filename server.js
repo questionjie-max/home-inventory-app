@@ -222,6 +222,45 @@ function tagsForItems(ids) {
   return map;
 }
 
+function normalizeTagName(v) {
+  return String(v ?? '').trim().slice(0, 30);
+}
+
+// 按名字找标签，没有就建；返回 id
+function ensureTag(name) {
+  const n = normalizeTagName(name);
+  if (!n) return null;
+  const existing = db.prepare('SELECT id FROM tags WHERE name = ?').get(n);
+  if (existing) return existing.id;
+  return Number(db.prepare('INSERT INTO tags (name) VALUES (?)').run(n).lastInsertRowid);
+}
+
+// tags 可以是标签 id、标签名或 {id,name} 的数组；整体替换
+function resolveTagId(t) {
+  if (t && typeof t === 'object') {
+    if (t.id) {
+      const row = db.prepare('SELECT id FROM tags WHERE id = ?').get(Number(t.id));
+      if (row) return row.id;
+    }
+    return ensureTag(t.name);
+  }
+  const s = String(t ?? '').trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) {
+    const row = db.prepare('SELECT id FROM tags WHERE id = ?').get(Number(s));
+    return row ? row.id : null;
+  }
+  return ensureTag(s);
+}
+
+function setItemTags(itemId, tags) {
+  db.prepare('DELETE FROM item_tags WHERE item_id = ?').run(itemId);
+  if (!Array.isArray(tags)) return;
+  const ids = new Set(tags.map(resolveTagId).filter(Boolean));
+  const ins = db.prepare('INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?, ?)');
+  for (const id of ids) ins.run(itemId, id);
+}
+
 function sendJson(res, status, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -515,9 +554,61 @@ const server = http.createServer(async (req, res) => {
         cleanText(body.brand), cleanText(body.model), price
       );
       const id = Number(info.lastInsertRowid);
+      if (Array.isArray(body.tags)) setItemTags(id, body.tags);
       logEvent('created', id, { to: body.location_id || null });
       const row = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
       return sendJson(res, 201, { ...itemView(row), tags: tagsForItems([id])[id] || [] });
+    }
+
+    // ---- 标签 ----
+    if (pathname === '/api/tags' && req.method === 'GET') {
+      const rows = db.prepare(
+        `SELECT t.id, t.name, t.created_at, COUNT(i.id) AS item_count
+         FROM tags t
+         LEFT JOIN item_tags it ON it.tag_id = t.id
+         LEFT JOIN items i ON i.id = it.item_id AND i.deleted_at IS NULL
+         GROUP BY t.id ORDER BY item_count DESC, t.name`
+      ).all();
+      return sendJson(res, 200, rows);
+    }
+
+    if (pathname === '/api/tags' && req.method === 'POST') {
+      const body = await readJson(req);
+      const name = normalizeTagName(body.name);
+      if (!name) return sendJson(res, 400, { error: '标签名不能为空' });
+      const existing = db.prepare('SELECT * FROM tags WHERE name = ?').get(name);
+      if (existing) return sendJson(res, 200, { ...existing, existed: true });
+      const info = db.prepare('INSERT INTO tags (name) VALUES (?)').run(name);
+      return sendJson(res, 201, db.prepare('SELECT * FROM tags WHERE id = ?').get(Number(info.lastInsertRowid)));
+    }
+
+    const tagMatch = /^\/api\/tags\/(\d+)$/.exec(pathname);
+    if (tagMatch && req.method === 'DELETE') {
+      const id = Number(tagMatch[1]);
+      db.prepare('DELETE FROM item_tags WHERE tag_id = ?').run(id);
+      db.prepare('DELETE FROM tags WHERE id = ?').run(id);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    const itemTagsMatch = /^\/api\/items\/(\d+)\/tags$/.exec(pathname);
+    if (itemTagsMatch) {
+      const id = Number(itemTagsMatch[1]);
+      const row = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
+      if (!row) return sendJson(res, 404, { error: '没找到这件东西' });
+      if (req.method === 'POST') {
+        const body = await readJson(req);
+        const tagId = body.tag_id ? resolveTagId(Number(body.tag_id)) : ensureTag(body.name);
+        if (!tagId) return sendJson(res, 400, { error: '标签名不能为空' });
+        db.prepare('INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?, ?)').run(id, tagId);
+        if (!row.deleted_at) logEvent('updated', id, { detail: { fields: ['tags'] } });
+        return sendJson(res, 200, { ok: true, tags: tagsForItems([id])[id] || [] });
+      }
+      if (req.method === 'DELETE') {
+        const tagId = Number(url.searchParams.get('tag_id') || 0);
+        db.prepare('DELETE FROM item_tags WHERE item_id = ? AND tag_id = ?').run(id, tagId);
+        if (!row.deleted_at) logEvent('updated', id, { detail: { fields: ['tags'] } });
+        return sendJson(res, 200, { ok: true, tags: tagsForItems([id])[id] || [] });
+      }
     }
 
     const itemMatch = /^\/api\/items\/(\d+)(\/restore)?$/.exec(pathname);
@@ -553,6 +644,7 @@ const server = http.createServer(async (req, res) => {
            WHERE id = ?`
         ).run(name, note, locId, photo, brand, model, price, id);
         if (row.photo && row.photo !== photo) fs.rmSync(path.join(PHOTO_DIR, row.photo), { force: true });
+        if (Array.isArray(body.tags)) setItemTags(id, body.tags);
         if (moved) logEvent('moved', id, { from: row.location_id, to: locId });
         else logEvent('updated', id, { detail: { fields: Object.keys(body).filter((k) => k !== 'photo_data_url') } });
         return sendJson(res, 200, itemView(db.prepare('SELECT * FROM items WHERE id = ?').get(id)));
