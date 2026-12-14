@@ -130,6 +130,12 @@ function logEvent(type, itemId, { from = null, to = null, detail = null } = {}) 
 function seedDemo() {
   const count = db.prepare('SELECT COUNT(*) AS c FROM locations').get().c;
   if (count > 0) return;
+  const svgFile = (file, color, emoji) => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640">` +
+      `<rect width="640" height="640" fill="${color}"/>` +
+      `<text x="320" y="360" font-size="240" text-anchor="middle">${emoji}</text></svg>`;
+    fs.writeFileSync(path.join(PHOTO_DIR, file), svg);
+  };
   const insLoc = db.prepare('INSERT INTO locations (name, parent_id) VALUES (?, ?)');
   const loc = (name, parent = null) => Number(insLoc.run(name, parent).lastInsertRowid);
   const xuanguan = loc('玄关'); const xuanguanDrawer = loc('鞋柜抽屉', xuanguan);
@@ -138,25 +144,53 @@ function seedDemo() {
   const woshi = loc('卧室'); const wardrobeBox = loc('衣柜顶层箱', woshi);
   const keting = loc('客厅'); const tvCabinet = loc('电视柜', keting);
 
+  // 位置照片（演示用 SVG 占位图）+ 备注
+  const locPhotos = [
+    [xuanguan, '🚪', '#dbeafe', '进门左手边'],
+    [yangtai, '🪴', '#dcfce7', '洗衣机旁边'],
+    [shufang, '📚', '#fef3c7', '靠窗那组柜子'],
+    [woshi, '🛏️', '#fce7f3', ''],
+    [keting, '🛋️', '#ede9fe', ''],
+  ];
+  const updLoc = db.prepare('UPDATE locations SET photo = ?, note = ? WHERE id = ?');
+  locPhotos.forEach(([id, emoji, color, note], i) => {
+    const file = `demo-loc-${i + 1}.svg`;
+    svgFile(file, color, emoji);
+    updLoc.run(file, note, id);
+  });
+
+  // [名字, 位置, emoji, 颜色, 备注, 品牌, 型号, 价格, 标签, 几天前确认]
   const demoItems = [
-    ['备用钥匙', xuanguanDrawer, '🔑', '#f59e0b', '大门和车钥匙各一把'],
-    ['电钻', yangtaiCabinet, '🛠️', '#3b82f6', '电池和钻头在同一个盒子里'],
-    ['充电线一盒', deskDrawer, '🔌', '#10b981', 'Type-C 和 Lightning 都有'],
-    ['护照', wardrobeBox, '🛂', '#8b5cf6', '全家三本放一起'],
-    ['换季被子', wardrobeBox, '🛏️', '#ec4899', ''],
-    ['说明书文件夹', tvCabinet, '📁', '#f97316', '家电说明书都在这'],
+    ['备用钥匙', xuanguanDrawer, '🔑', '#f59e0b', '大门和车钥匙各一把', '', '', null, ['钥匙'], 2],
+    ['电钻', yangtaiCabinet, '🛠️', '#3b82f6', '电池和钻头在同一个盒子里', '博世', 'GSB 120', 399, ['工具'], 200],
+    ['充电线一盒', deskDrawer, '🔌', '#10b981', 'Type-C 和 Lightning 都有', '', '', null, ['数码', '线材'], 10],
+    ['护照', wardrobeBox, '🛂', '#8b5cf6', '全家三本放一起', '', '', null, ['证件'], 30],
+    ['换季被子', wardrobeBox, '🛏️', '#ec4899', '', '', '', null, ['冬衣', '床品'], 300],
+    ['说明书文件夹', tvCabinet, '📁', '#f97316', '家电说明书都在这', '', '', null, ['说明书'], 5],
+    ['华为手机', deskDrawer, '📱', '#0ea5e9', '主手机，保修到明年', '华为', 'Mate 60', 5999, ['手机', '数码'], 1],
+    ['羽绒服', wardrobeBox, '🧥', '#f43f5e', '去年冬天买的', '波司登', 'B8014', 899, ['冬衣'], 320],
   ];
   const insItem = db.prepare(
-    'INSERT INTO items (name, note, location_id, photo) VALUES (?, ?, ?, ?)'
+    `INSERT INTO items (name, note, location_id, photo, brand, model, price, last_confirmed_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now','localtime', ?))`
   );
-  demoItems.forEach(([name, locId, emoji, color, note], i) => {
+  const ids = {};
+  demoItems.forEach(([name, locId, emoji, color, note, brand, model, price, tags, daysAgo], i) => {
     const file = `demo-${i + 1}.svg`;
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640">` +
-      `<rect width="640" height="640" fill="${color}"/>` +
-      `<text x="320" y="360" font-size="240" text-anchor="middle">${emoji}</text></svg>`;
-    fs.writeFileSync(path.join(PHOTO_DIR, file), svg);
-    insItem.run(name, note, locId, file);
+    svgFile(file, color, emoji);
+    const info = insItem.run(
+      name, note, locId, file, brand || null, model || null, price,
+      `-${daysAgo} days`
+    );
+    const id = Number(info.lastInsertRowid);
+    ids[name] = id;
+    setItemTags(id, tags);
+    logEvent('created', id, { to: locId });
   });
+  // 双向关联演示
+  const link = db.prepare('INSERT OR IGNORE INTO item_links (item_id, linked_item_id) VALUES (?, ?)');
+  link.run(ids['华为手机'], ids['充电线一盒']);
+  link.run(ids['护照'], ids['备用钥匙']);
   console.log('[seed] demo data inserted');
 }
 if (SEED_DEMO) seedDemo();
@@ -397,9 +431,32 @@ function exportZip() {
   const locations = db.prepare('SELECT * FROM locations ORDER BY id').all();
   const items = db.prepare('SELECT * FROM items ORDER BY id').all()
     .map((r) => ({ ...r, location_path: locationPath(r.location_id) }));
+  const tags = db.prepare('SELECT * FROM tags ORDER BY id').all();
+  const itemTags = db.prepare('SELECT * FROM item_tags ORDER BY item_id, tag_id').all();
+  const itemLinks = db.prepare('SELECT * FROM item_links ORDER BY item_id, linked_item_id').all();
+  const events = db.prepare('SELECT * FROM events ORDER BY id').all();
+  const meta = {
+    app: '放哪儿了',
+    version: '0.2.0',
+    exported_at: new Date().toISOString(),
+    counts: {
+      locations: locations.length,
+      items: items.length,
+      tags: tags.length,
+      item_tags: itemTags.length,
+      item_links: itemLinks.length,
+      events: events.length,
+    },
+  };
+  const json = (name, value) => ({ name, data: Buffer.from(JSON.stringify(value, null, 2)) });
   const entries = [
-    { name: 'locations.json', data: Buffer.from(JSON.stringify(locations, null, 2)) },
-    { name: 'items.json', data: Buffer.from(JSON.stringify(items, null, 2)) },
+    json('metadata.json', meta),
+    json('locations.json', locations),
+    json('items.json', items),
+    json('tags.json', tags),
+    json('item_tags.json', itemTags),
+    json('item_links.json', itemLinks),
+    json('events.json', events),
   ];
   // 数据库快照（VACUUM INTO 保证一致性）
   const tmpDb = path.join(DATA_DIR, `.export-${Date.now()}.db`);

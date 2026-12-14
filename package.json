@@ -1,1 +1,1 @@
-{"description":"放哪儿了 —— 极简家庭物品位置管理（单容器、SQLite、零依赖）","engines":{"node":">=22.5"},"name":"home-inventory-app","private":true,"scripts":{"start":"node server.js"},"version":"0.1.0"}
+{"description":"放哪儿了 —— 个人家庭存储仓库（单容器、SQLite、零依赖）","engines":{"node":">=22.5"},"name":"home-inventory-app","private":true,"scripts":{"start":"node server.js"},"version":"0.2.0"}
