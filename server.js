@@ -54,10 +54,88 @@ db.exec(`
   );
 `);
 
+// ---------- 迁移（幂等；兼容 v0.1 旧库，不丢数据） ----------
+// 原则：只加列/加表，不改旧列名（v0.1 的 items.photo 继续用），重复启动不报错。
+function hasColumn(table, column) {
+  return db.prepare(
+    "SELECT COUNT(*) AS c FROM pragma_table_info(?) WHERE name = ?"
+  ).get(table, column).c > 0;
+}
+function ensureColumn(table, column, ddl) {
+  if (!hasColumn(table, column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+}
+
+function migrate() {
+  // v0.2 位置：照片、备注、软删除
+  ensureColumn('locations', 'photo', 'TEXT');
+  ensureColumn('locations', 'note', 'TEXT');
+  ensureColumn('locations', 'deleted_at', 'TEXT');
+  // v0.2 物品：扩展字段、状态、最后确认时间
+  ensureColumn('items', 'brand', 'TEXT');
+  ensureColumn('items', 'model', 'TEXT');
+  ensureColumn('items', 'price', 'REAL');
+  ensureColumn('items', 'status', "TEXT NOT NULL DEFAULT 'in_place'");
+  ensureColumn('items', 'last_confirmed_at', 'TEXT');
+  // v0.2 新表（一次建好；embeddings 第三期才填充）
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS tags (
+      id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      name       TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+    );
+    CREATE TABLE IF NOT EXISTS item_tags (
+      item_id INTEGER NOT NULL REFERENCES items(id),
+      tag_id  INTEGER NOT NULL REFERENCES tags(id),
+      PRIMARY KEY (item_id, tag_id)
+    );
+    CREATE TABLE IF NOT EXISTS item_links (
+      item_id        INTEGER NOT NULL REFERENCES items(id),
+      linked_item_id INTEGER NOT NULL REFERENCES items(id),
+      created_at     TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+      PRIMARY KEY (item_id, linked_item_id),
+      CHECK (item_id <> linked_item_id)
+    );
+    CREATE TABLE IF NOT EXISTS events (
+      id               INTEGER PRIMARY KEY AUTOINCREMENT,
+      item_id          INTEGER REFERENCES items(id),
+      type             TEXT NOT NULL,
+      from_location_id INTEGER,
+      to_location_id   INTEGER,
+      detail           TEXT,
+      created_at       TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+    );
+    CREATE TABLE IF NOT EXISTS embeddings (
+      item_id    INTEGER PRIMARY KEY REFERENCES items(id),
+      model      TEXT NOT NULL,
+      vector     BLOB NOT NULL,
+      text_hash  TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_events_item ON events(item_id);
+    CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
+    CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_id);
+  `);
+}
+migrate();
+
+// 事件日志：只追加不修改，是统计与 agent 提醒的事实来源
+function logEvent(type, itemId, { from = null, to = null, detail = null } = {}) {
+  db.prepare(
+    `INSERT INTO events (item_id, type, from_location_id, to_location_id, detail)
+     VALUES (?, ?, ?, ?, ?)`
+  ).run(itemId, type, from, to, detail ? JSON.stringify(detail) : null);
+}
+
 // ---------- 演示数据（仅 SEED_DEMO=1 且库为空时） ----------
 function seedDemo() {
   const count = db.prepare('SELECT COUNT(*) AS c FROM locations').get().c;
   if (count > 0) return;
+  const svgFile = (file, color, emoji) => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640">` +
+      `<rect width="640" height="640" fill="${color}"/>` +
+      `<text x="320" y="360" font-size="240" text-anchor="middle">${emoji}</text></svg>`;
+    fs.writeFileSync(path.join(PHOTO_DIR, file), svg);
+  };
   const insLoc = db.prepare('INSERT INTO locations (name, parent_id) VALUES (?, ?)');
   const loc = (name, parent = null) => Number(insLoc.run(name, parent).lastInsertRowid);
   const xuanguan = loc('玄关'); const xuanguanDrawer = loc('鞋柜抽屉', xuanguan);
@@ -66,25 +144,53 @@ function seedDemo() {
   const woshi = loc('卧室'); const wardrobeBox = loc('衣柜顶层箱', woshi);
   const keting = loc('客厅'); const tvCabinet = loc('电视柜', keting);
 
+  // 位置照片（演示用 SVG 占位图）+ 备注
+  const locPhotos = [
+    [xuanguan, '🚪', '#dbeafe', '进门左手边'],
+    [yangtai, '🪴', '#dcfce7', '洗衣机旁边'],
+    [shufang, '📚', '#fef3c7', '靠窗那组柜子'],
+    [woshi, '🛏️', '#fce7f3', ''],
+    [keting, '🛋️', '#ede9fe', ''],
+  ];
+  const updLoc = db.prepare('UPDATE locations SET photo = ?, note = ? WHERE id = ?');
+  locPhotos.forEach(([id, emoji, color, note], i) => {
+    const file = `demo-loc-${i + 1}.svg`;
+    svgFile(file, color, emoji);
+    updLoc.run(file, note, id);
+  });
+
+  // [名字, 位置, emoji, 颜色, 备注, 品牌, 型号, 价格, 标签, 几天前确认]
   const demoItems = [
-    ['备用钥匙', xuanguanDrawer, '🔑', '#f59e0b', '大门和车钥匙各一把'],
-    ['电钻', yangtaiCabinet, '🛠️', '#3b82f6', '电池和钻头在同一个盒子里'],
-    ['充电线一盒', deskDrawer, '🔌', '#10b981', 'Type-C 和 Lightning 都有'],
-    ['护照', wardrobeBox, '🛂', '#8b5cf6', '全家三本放一起'],
-    ['换季被子', wardrobeBox, '🛏️', '#ec4899', ''],
-    ['说明书文件夹', tvCabinet, '📁', '#f97316', '家电说明书都在这'],
+    ['备用钥匙', xuanguanDrawer, '🔑', '#f59e0b', '大门和车钥匙各一把', '', '', null, ['钥匙'], 2],
+    ['电钻', yangtaiCabinet, '🛠️', '#3b82f6', '电池和钻头在同一个盒子里', '博世', 'GSB 120', 399, ['工具'], 200],
+    ['充电线一盒', deskDrawer, '🔌', '#10b981', 'Type-C 和 Lightning 都有', '', '', null, ['数码', '线材'], 10],
+    ['护照', wardrobeBox, '🛂', '#8b5cf6', '全家三本放一起', '', '', null, ['证件'], 30],
+    ['换季被子', wardrobeBox, '🛏️', '#ec4899', '', '', '', null, ['冬衣', '床品'], 300],
+    ['说明书文件夹', tvCabinet, '📁', '#f97316', '家电说明书都在这', '', '', null, ['说明书'], 5],
+    ['华为手机', deskDrawer, '📱', '#0ea5e9', '主手机，保修到明年', '华为', 'Mate 60', 5999, ['手机', '数码'], 1],
+    ['羽绒服', wardrobeBox, '🧥', '#f43f5e', '去年冬天买的', '波司登', 'B8014', 899, ['冬衣'], 320],
   ];
   const insItem = db.prepare(
-    'INSERT INTO items (name, note, location_id, photo) VALUES (?, ?, ?, ?)'
+    `INSERT INTO items (name, note, location_id, photo, brand, model, price, last_confirmed_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now','localtime', ?))`
   );
-  demoItems.forEach(([name, locId, emoji, color, note], i) => {
+  const ids = {};
+  demoItems.forEach(([name, locId, emoji, color, note, brand, model, price, tags, daysAgo], i) => {
     const file = `demo-${i + 1}.svg`;
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640">` +
-      `<rect width="640" height="640" fill="${color}"/>` +
-      `<text x="320" y="360" font-size="240" text-anchor="middle">${emoji}</text></svg>`;
-    fs.writeFileSync(path.join(PHOTO_DIR, file), svg);
-    insItem.run(name, note, locId, file);
+    svgFile(file, color, emoji);
+    const info = insItem.run(
+      name, note, locId, file, brand || null, model || null, price,
+      `-${daysAgo} days`
+    );
+    const id = Number(info.lastInsertRowid);
+    ids[name] = id;
+    setItemTags(id, tags);
+    logEvent('created', id, { to: locId });
   });
+  // 双向关联演示
+  const link = db.prepare('INSERT OR IGNORE INTO item_links (item_id, linked_item_id) VALUES (?, ?)');
+  link.run(ids['华为手机'], ids['充电线一盒']);
+  link.run(ids['护照'], ids['备用钥匙']);
   console.log('[seed] demo data inserted');
 }
 if (SEED_DEMO) seedDemo();
@@ -111,10 +217,108 @@ function itemView(row) {
     location_id: row.location_id,
     location_path: locationPath(row.location_id),
     photo_url: row.photo ? `/photos/${row.photo}` : null,
+    brand: row.brand || null,
+    model: row.model || null,
+    price: row.price === null || row.price === undefined ? null : row.price,
+    status: row.status || 'in_place',
+    last_confirmed_at: row.last_confirmed_at || null,
     created_at: row.created_at,
     updated_at: row.updated_at,
     deleted_at: row.deleted_at,
   };
+}
+
+// 某个位置及其直属子位置（两级封顶，所以一层就够）
+function locationAndChildren(id) {
+  const n = Number(id);
+  return [n, ...db.prepare('SELECT id FROM locations WHERE parent_id = ?').all(n).map((r) => r.id)];
+}
+
+function activeLocations() {
+  return db.prepare('SELECT * FROM locations WHERE deleted_at IS NULL ORDER BY parent_id IS NOT NULL, id').all();
+}
+
+// 详情页用的完整视图：物品 + 标签 + 关联（我关联的）+ 被关联（关联我的）
+function detailView(row) {
+  const brief = (r) => ({
+    id: r.id,
+    name: r.name,
+    photo_url: r.photo ? `/photos/${r.photo}` : null,
+    location_path: locationPath(r.location_id),
+    status: r.status || 'in_place',
+    deleted_at: r.deleted_at || null,
+  });
+  const links = db.prepare(
+    `SELECT i.* FROM item_links l JOIN items i ON i.id = l.linked_item_id
+     WHERE l.item_id = ? AND i.deleted_at IS NULL ORDER BY i.name`
+  ).all(row.id).map(brief);
+  const backlinks = db.prepare(
+    `SELECT i.* FROM item_links l JOIN items i ON i.id = l.item_id
+     WHERE l.linked_item_id = ? AND i.deleted_at IS NULL ORDER BY i.name`
+  ).all(row.id).map(brief);
+  return {
+    ...itemView(row),
+    tags: tagsForItems([row.id])[row.id] || [],
+    links,
+    backlinks,
+  };
+}
+
+function cleanText(v) {
+  const s = String(v ?? '').trim();
+  return s || null;
+}
+
+// 批量取物品标签，避免列表页 N+1 查询
+function tagsForItems(ids) {
+  const map = {};
+  const uniq = [...new Set(ids.map(Number).filter(Boolean))];
+  if (!uniq.length) return map;
+  const rows = db.prepare(
+    `SELECT it.item_id, t.id, t.name FROM item_tags it JOIN tags t ON t.id = it.tag_id
+     WHERE it.item_id IN (${uniq.map(() => '?').join(',')}) ORDER BY t.name`
+  ).all(...uniq);
+  for (const r of rows) (map[r.item_id] ||= []).push({ id: r.id, name: r.name });
+  return map;
+}
+
+function normalizeTagName(v) {
+  return String(v ?? '').trim().slice(0, 30);
+}
+
+// 按名字找标签，没有就建；返回 id
+function ensureTag(name) {
+  const n = normalizeTagName(name);
+  if (!n) return null;
+  const existing = db.prepare('SELECT id FROM tags WHERE name = ?').get(n);
+  if (existing) return existing.id;
+  return Number(db.prepare('INSERT INTO tags (name) VALUES (?)').run(n).lastInsertRowid);
+}
+
+// tags 可以是标签 id、标签名或 {id,name} 的数组；整体替换
+function resolveTagId(t) {
+  if (t && typeof t === 'object') {
+    if (t.id) {
+      const row = db.prepare('SELECT id FROM tags WHERE id = ?').get(Number(t.id));
+      if (row) return row.id;
+    }
+    return ensureTag(t.name);
+  }
+  const s = String(t ?? '').trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) {
+    const row = db.prepare('SELECT id FROM tags WHERE id = ?').get(Number(s));
+    return row ? row.id : null;
+  }
+  return ensureTag(s);
+}
+
+function setItemTags(itemId, tags) {
+  db.prepare('DELETE FROM item_tags WHERE item_id = ?').run(itemId);
+  if (!Array.isArray(tags)) return;
+  const ids = new Set(tags.map(resolveTagId).filter(Boolean));
+  const ins = db.prepare('INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?, ?)');
+  for (const id of ids) ins.run(itemId, id);
 }
 
 function sendJson(res, status, obj) {
@@ -227,9 +431,32 @@ function exportZip() {
   const locations = db.prepare('SELECT * FROM locations ORDER BY id').all();
   const items = db.prepare('SELECT * FROM items ORDER BY id').all()
     .map((r) => ({ ...r, location_path: locationPath(r.location_id) }));
+  const tags = db.prepare('SELECT * FROM tags ORDER BY id').all();
+  const itemTags = db.prepare('SELECT * FROM item_tags ORDER BY item_id, tag_id').all();
+  const itemLinks = db.prepare('SELECT * FROM item_links ORDER BY item_id, linked_item_id').all();
+  const events = db.prepare('SELECT * FROM events ORDER BY id').all();
+  const meta = {
+    app: '放哪儿了',
+    version: '0.2.0',
+    exported_at: new Date().toISOString(),
+    counts: {
+      locations: locations.length,
+      items: items.length,
+      tags: tags.length,
+      item_tags: itemTags.length,
+      item_links: itemLinks.length,
+      events: events.length,
+    },
+  };
+  const json = (name, value) => ({ name, data: Buffer.from(JSON.stringify(value, null, 2)) });
   const entries = [
-    { name: 'locations.json', data: Buffer.from(JSON.stringify(locations, null, 2)) },
-    { name: 'items.json', data: Buffer.from(JSON.stringify(items, null, 2)) },
+    json('metadata.json', meta),
+    json('locations.json', locations),
+    json('items.json', items),
+    json('tags.json', tags),
+    json('item_tags.json', itemTags),
+    json('item_links.json', itemLinks),
+    json('events.json', events),
   ];
   // 数据库快照（VACUUM INTO 保证一致性）
   const tmpDb = path.join(DATA_DIR, `.export-${Date.now()}.db`);
@@ -283,7 +510,7 @@ const server = http.createServer(async (req, res) => {
 
     // ---- API ----
     if (pathname === '/api/locations' && req.method === 'GET') {
-      const rows = db.prepare('SELECT * FROM locations ORDER BY parent_id IS NOT NULL, id').all();
+      const rows = activeLocations();
       const counts = {};
       for (const r of db.prepare(
         'SELECT location_id, COUNT(*) AS c FROM items WHERE deleted_at IS NULL GROUP BY location_id'
@@ -291,60 +518,106 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, rows.map((r) => ({
         ...r,
         path: locationPath(r.id),
-        item_count: counts[r.id] || 0,
+        photo_url: r.photo ? `/photos/${r.photo}` : null,
+        // 房间的件数含其下柜子/抽屉/箱子的物品
+        item_count: locationAndChildren(r.id).reduce((sum, lid) => sum + (counts[lid] || 0), 0),
       })));
     }
 
     if (pathname === '/api/locations' && req.method === 'POST') {
-      const { name, parent_id } = await readJson(req);
+      const body = await readJson(req);
+      const name = body.name;
       if (!name || !String(name).trim()) return sendJson(res, 400, { error: '位置名字不能为空' });
-      let parentId = parent_id || null;
+      let parentId = body.parent_id || null;
       if (parentId) {
-        const parent = db.prepare('SELECT * FROM locations WHERE id = ?').get(parentId);
+        const parent = db.prepare('SELECT * FROM locations WHERE id = ? AND deleted_at IS NULL').get(parentId);
         if (!parent) return sendJson(res, 400, { error: '上级位置不存在' });
         if (parent.parent_id) return sendJson(res, 400, { error: '位置最多两级' });
       }
       const dup = db.prepare(
-        'SELECT id FROM locations WHERE name = ? AND parent_id IS ?'
+        'SELECT id FROM locations WHERE name = ? AND parent_id IS ? AND deleted_at IS NULL'
       ).get(String(name).trim(), parentId);
       if (dup) return sendJson(res, 200, { id: dup.id, path: locationPath(dup.id), existed: true });
-      const info = db.prepare('INSERT INTO locations (name, parent_id) VALUES (?, ?)')
-        .run(String(name).trim(), parentId);
+      const photo = body.photo_data_url ? savePhoto(body.photo_data_url) : null;
+      const info = db.prepare('INSERT INTO locations (name, parent_id, note, photo) VALUES (?, ?, ?, ?)')
+        .run(String(name).trim(), parentId, String(body.note || '').trim(), photo);
       const id = Number(info.lastInsertRowid);
       return sendJson(res, 201, { id, path: locationPath(id) });
     }
 
-    const locDel = /^\/api\/locations\/(\d+)$/.exec(pathname);
-    if (locDel && req.method === 'DELETE') {
-      const id = Number(locDel[1]);
-      const child = db.prepare('SELECT COUNT(*) AS c FROM locations WHERE parent_id = ?').get(id).c;
-      const itemCount = db.prepare(
-        'SELECT COUNT(*) AS c FROM items WHERE location_id = ? AND deleted_at IS NULL'
+    const locMatch = /^\/api\/locations\/(\d+)$/.exec(pathname);
+    if (locMatch && req.method === 'PATCH') {
+      const id = Number(locMatch[1]);
+      const row = db.prepare('SELECT * FROM locations WHERE id = ? AND deleted_at IS NULL').get(id);
+      if (!row) return sendJson(res, 404, { error: '位置不存在' });
+      const body = await readJson(req);
+      const name = body.name !== undefined ? String(body.name).trim() : row.name;
+      if (!name) return sendJson(res, 400, { error: '位置名字不能为空' });
+      const note = body.note !== undefined ? String(body.note).trim() : row.note;
+      let photo = row.photo;
+      if (body.remove_photo) photo = null;
+      if (body.photo_data_url) photo = savePhoto(body.photo_data_url);
+      const dup = db.prepare(
+        'SELECT id FROM locations WHERE name = ? AND parent_id IS ? AND deleted_at IS NULL AND id <> ?'
+      ).get(name, row.parent_id, id);
+      if (dup) return sendJson(res, 400, { error: '同一层已经有同名位置了' });
+      db.prepare('UPDATE locations SET name = ?, note = ?, photo = ? WHERE id = ?').run(name, note, photo, id);
+      if (row.photo && row.photo !== photo) {
+        fs.rmSync(path.join(PHOTO_DIR, row.photo), { force: true });
+      }
+      return sendJson(res, 200, {
+        id, name, note, photo_url: photo ? `/photos/${photo}` : null, path: locationPath(id),
+      });
+    }
+
+    if (locMatch && req.method === 'DELETE') {
+      const id = Number(locMatch[1]);
+      const row = db.prepare('SELECT * FROM locations WHERE id = ? AND deleted_at IS NULL').get(id);
+      if (!row) return sendJson(res, 404, { error: '位置不存在' });
+      const child = db.prepare(
+        'SELECT COUNT(*) AS c FROM locations WHERE parent_id = ? AND deleted_at IS NULL'
       ).get(id).c;
+      // 回收站里的物品也算：否则恢复后会指向一个不存在的位置
+      const itemCount = db.prepare('SELECT COUNT(*) AS c FROM items WHERE location_id = ?').get(id).c;
       if (child > 0 || itemCount > 0) {
         return sendJson(res, 400, { error: '这个位置下面还有东西，先挪走再删' });
       }
-      db.prepare('DELETE FROM locations WHERE id = ?').run(id);
+      db.prepare("UPDATE locations SET deleted_at = datetime('now','localtime') WHERE id = ?").run(id);
       return sendJson(res, 200, { ok: true });
     }
 
     if (pathname === '/api/items' && req.method === 'GET') {
       const q = (url.searchParams.get('q') || '').trim();
       const locationId = url.searchParams.get('location_id');
+      const tagId = url.searchParams.get('tag');
+      const status = url.searchParams.get('status');
       const trash = url.searchParams.get('trash') === '1';
       let rows = db.prepare(
         `SELECT * FROM items WHERE deleted_at IS ${trash ? 'NOT NULL' : 'NULL'}
          ORDER BY updated_at DESC, id DESC`
       ).all();
-      if (locationId) rows = rows.filter((r) => String(r.location_id) === String(locationId));
+      if (locationId) {
+        const ids = locationAndChildren(locationId).map(String);
+        rows = rows.filter((r) => ids.includes(String(r.location_id)));
+      }
+      if (tagId) {
+        const tagged = new Set(db.prepare('SELECT item_id FROM item_tags WHERE tag_id = ?')
+          .all(Number(tagId)).map((r) => r.item_id));
+        rows = rows.filter((r) => tagged.has(r.id));
+      }
+      if (status) rows = rows.filter((r) => (r.status || 'in_place') === status);
       if (q) {
         const kw = q.toLowerCase();
+        const tagMap = tagsForItems(rows.map((r) => r.id));
         rows = rows.filter((r) =>
           r.name.toLowerCase().includes(kw) ||
           (r.note || '').toLowerCase().includes(kw) ||
+          (r.brand || '').toLowerCase().includes(kw) ||
+          (r.model || '').toLowerCase().includes(kw) ||
+          (tagMap[r.id] || []).some((t) => t.name.toLowerCase().includes(kw)) ||
           locationPath(r.location_id).toLowerCase().includes(kw));
       }
-      return sendJson(res, 200, rows.map(itemView));
+      return sendJson(res, 200, rows.map((r) => ({ ...itemView(r), tags: tagsForItems([r.id])[r.id] || [] })));
     }
 
     if (pathname === '/api/items' && req.method === 'POST') {
@@ -353,11 +626,288 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: '给它起个名字吧' });
       }
       const photo = body.photo_data_url ? savePhoto(body.photo_data_url) : null;
+      const price = body.price === undefined || body.price === null || body.price === ''
+        ? null : Number(body.price);
+      if (price !== null && !Number.isFinite(price)) return sendJson(res, 400, { error: '价格得是数字' });
       const info = db.prepare(
-        'INSERT INTO items (name, note, location_id, photo) VALUES (?, ?, ?, ?)'
-      ).run(String(body.name).trim(), String(body.note || '').trim(), body.location_id || null, photo);
-      const row = db.prepare('SELECT * FROM items WHERE id = ?').get(Number(info.lastInsertRowid));
-      return sendJson(res, 201, itemView(row));
+        `INSERT INTO items (name, note, location_id, photo, brand, model, price, last_confirmed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now','localtime'))`
+      ).run(
+        String(body.name).trim(), String(body.note || '').trim(), body.location_id || null, photo,
+        cleanText(body.brand), cleanText(body.model), price
+      );
+      const id = Number(info.lastInsertRowid);
+      if (Array.isArray(body.tags)) setItemTags(id, body.tags);
+      logEvent('created', id, { to: body.location_id || null });
+      const row = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
+      return sendJson(res, 201, { ...itemView(row), tags: tagsForItems([id])[id] || [] });
+    }
+
+    // ---- 标签 ----
+    if (pathname === '/api/tags' && req.method === 'GET') {
+      const rows = db.prepare(
+        `SELECT t.id, t.name, t.created_at, COUNT(i.id) AS item_count
+         FROM tags t
+         LEFT JOIN item_tags it ON it.tag_id = t.id
+         LEFT JOIN items i ON i.id = it.item_id AND i.deleted_at IS NULL
+         GROUP BY t.id ORDER BY item_count DESC, t.name`
+      ).all();
+      return sendJson(res, 200, rows);
+    }
+
+    if (pathname === '/api/tags' && req.method === 'POST') {
+      const body = await readJson(req);
+      const name = normalizeTagName(body.name);
+      if (!name) return sendJson(res, 400, { error: '标签名不能为空' });
+      const existing = db.prepare('SELECT * FROM tags WHERE name = ?').get(name);
+      if (existing) return sendJson(res, 200, { ...existing, existed: true });
+      const info = db.prepare('INSERT INTO tags (name) VALUES (?)').run(name);
+      return sendJson(res, 201, db.prepare('SELECT * FROM tags WHERE id = ?').get(Number(info.lastInsertRowid)));
+    }
+
+    const tagMatch = /^\/api\/tags\/(\d+)$/.exec(pathname);
+    if (tagMatch && req.method === 'DELETE') {
+      const id = Number(tagMatch[1]);
+      db.prepare('DELETE FROM item_tags WHERE tag_id = ?').run(id);
+      db.prepare('DELETE FROM tags WHERE id = ?').run(id);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    const itemTagsMatch = /^\/api\/items\/(\d+)\/tags$/.exec(pathname);
+    if (itemTagsMatch) {
+      const id = Number(itemTagsMatch[1]);
+      const row = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
+      if (!row) return sendJson(res, 404, { error: '没找到这件东西' });
+      if (req.method === 'POST') {
+        const body = await readJson(req);
+        const tagId = body.tag_id ? resolveTagId(Number(body.tag_id)) : ensureTag(body.name);
+        if (!tagId) return sendJson(res, 400, { error: '标签名不能为空' });
+        db.prepare('INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?, ?)').run(id, tagId);
+        if (!row.deleted_at) logEvent('updated', id, { detail: { fields: ['tags'] } });
+        return sendJson(res, 200, { ok: true, tags: tagsForItems([id])[id] || [] });
+      }
+      if (req.method === 'DELETE') {
+        const tagId = Number(url.searchParams.get('tag_id') || 0);
+        db.prepare('DELETE FROM item_tags WHERE item_id = ? AND tag_id = ?').run(id, tagId);
+        if (!row.deleted_at) logEvent('updated', id, { detail: { fields: ['tags'] } });
+        return sendJson(res, 200, { ok: true, tags: tagsForItems([id])[id] || [] });
+      }
+    }
+
+    // ---------- 找到了 / 放回去 ----------
+    const itemActionMatch = /^\/api\/items\/(\d+)\/(found|return)$/.exec(pathname);
+    if (itemActionMatch && req.method === 'POST') {
+      const id = Number(itemActionMatch[1]);
+      const row = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
+      if (!row || row.deleted_at) return sendJson(res, 404, { error: '没找到这件东西' });
+      const body = await readJson(req);
+      const now = "datetime('now','localtime')";
+      const requireLocation = (locId) => {
+        if (!locId) return null;
+        return db.prepare('SELECT id FROM locations WHERE id = ? AND deleted_at IS NULL').get(Number(locId));
+      };
+
+      if (itemActionMatch[2] === 'found') {
+        const action = body.action || 'keep';
+        if (action === 'keep') {
+          db.prepare(`UPDATE items SET status = 'in_place', last_confirmed_at = ${now},
+            updated_at = ${now} WHERE id = ?`).run(id);
+          logEvent('found', id, { to: row.location_id, detail: { action: 'keep' } });
+        } else if (action === 'move') {
+          if (!body.location_id) return sendJson(res, 400, { error: '选一个新位置' });
+          const loc = requireLocation(body.location_id);
+          if (!loc) return sendJson(res, 400, { error: '新位置不存在' });
+          db.prepare(`UPDATE items SET status = 'in_place', location_id = ?, last_confirmed_at = ${now},
+            updated_at = ${now} WHERE id = ?`).run(loc.id, id);
+          logEvent('moved', id, { from: row.location_id, to: loc.id, detail: { source: 'found' } });
+        } else if (action === 'take_out') {
+          db.prepare(`UPDATE items SET status = 'taken_out', updated_at = ${now} WHERE id = ?`).run(id);
+          logEvent('taken_out', id, { from: row.location_id });
+        } else {
+          return sendJson(res, 400, { error: '不认识的操作' });
+        }
+      } else {
+        let newLocId = row.location_id;
+        if (body.location_id !== undefined && body.location_id !== null) {
+          const loc = requireLocation(body.location_id);
+          if (!loc) return sendJson(res, 400, { error: '位置不存在' });
+          newLocId = loc.id;
+        }
+        db.prepare(`UPDATE items SET status = 'in_place', location_id = ?, last_confirmed_at = ${now},
+          updated_at = ${now} WHERE id = ?`).run(newLocId, id);
+        logEvent('returned', id, { from: row.location_id, to: newLocId });
+      }
+      return sendJson(res, 200, detailView(db.prepare('SELECT * FROM items WHERE id = ?').get(id)));
+    }
+
+    // ---------- 图谱：物品 / 位置 / 标签 + 三类边 ----------
+    if (pathname === '/api/graph' && req.method === 'GET') {
+      const full = url.searchParams.get('full') === '1';
+      const items = db.prepare(
+        'SELECT id, name, location_id, status FROM items WHERE deleted_at IS NULL ORDER BY id'
+      ).all();
+      const locations = activeLocations();
+      const tags = db.prepare('SELECT id, name FROM tags ORDER BY name').all();
+      const links = db.prepare('SELECT item_id, linked_item_id FROM item_links').all();
+      const itemTags = db.prepare('SELECT item_id, tag_id FROM item_tags').all();
+
+      const linkedIds = new Set();
+      for (const l of links) { linkedIds.add(l.item_id); linkedIds.add(l.linked_item_id); }
+      const truncated = items.length > 300 && !full;
+      const shown = truncated ? items.filter((i) => linkedIds.has(i.id)) : items;
+      const shownIds = new Set(shown.map((i) => i.id));
+
+      const nodes = [];
+      const edges = [];
+      for (const l of locations) {
+        nodes.push({
+          id: `loc:${l.id}`, kind: l.parent_id ? 'sublocation' : 'room', label: l.name,
+          location_id: l.id,
+        });
+      }
+      for (const t of tags) {
+        nodes.push({ id: `tag:${t.id}`, kind: 'tag', label: t.name, tag_id: t.id });
+      }
+      for (const i of shown) {
+        nodes.push({ id: `item:${i.id}`, kind: 'item', label: i.name, item_id: i.id, status: i.status });
+        if (i.location_id) edges.push({ source: `item:${i.id}`, target: `loc:${i.location_id}` });
+      }
+      for (const it of itemTags) {
+        if (shownIds.has(it.item_id)) edges.push({ source: `item:${it.item_id}`, target: `tag:${it.tag_id}` });
+      }
+      const seen = new Set();
+      for (const l of links) {
+        if (!shownIds.has(l.item_id) || !shownIds.has(l.linked_item_id)) continue;
+        const key = [l.item_id, l.linked_item_id].sort((a, b) => a - b).join('-');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        edges.push({ source: `item:${l.item_id}`, target: `item:${l.linked_item_id}` });
+      }
+      const locationIds = new Set(locations.map((l) => l.id));
+      const tagIds = new Set(tags.map((t) => t.id));
+      return sendJson(res, 200, {
+        nodes,
+        edges: edges.filter((e) => {
+          const ok = (id) => id.startsWith('item:')
+            ? shownIds.has(Number(id.slice(5)))
+            : id.startsWith('loc:') ? locationIds.has(Number(id.slice(4))) : tagIds.has(Number(id.slice(4)));
+          return ok(e.source) && ok(e.target);
+        }),
+        total_items: items.length,
+        shown_items: shown.length,
+        truncated,
+        threshold: 300,
+      });
+    }
+
+    // ---------- 统计 / 久未确认 / 最近动态 ----------
+    if (pathname === '/api/stats' && req.method === 'GET') {
+      const totals = db.prepare(
+        `SELECT COUNT(*) AS item_count,
+                SUM(CASE WHEN status = 'taken_out' THEN 1 ELSE 0 END) AS taken_out,
+                SUM(CASE WHEN location_id IS NULL THEN 1 ELSE 0 END) AS unlocated,
+                SUM(CASE WHEN price IS NOT NULL THEN 1 ELSE 0 END) AS priced_count,
+                SUM(price) AS priced_total
+         FROM items WHERE deleted_at IS NULL`
+      ).get();
+      const trash_count = db.prepare('SELECT COUNT(*) AS c FROM items WHERE deleted_at IS NOT NULL').get().c;
+      const location_count = db.prepare('SELECT COUNT(*) AS c FROM locations WHERE deleted_at IS NULL').get().c;
+      const tag_count = db.prepare('SELECT COUNT(*) AS c FROM tags').get().c;
+
+      const counts = {};
+      for (const r of db.prepare(
+        'SELECT location_id, COUNT(*) AS c FROM items WHERE deleted_at IS NULL GROUP BY location_id'
+      ).all()) counts[r.location_id] = r.c;
+      const by_room = activeLocations().filter((l) => !l.parent_id).map((room) => ({
+        id: room.id,
+        name: room.name,
+        count: locationAndChildren(room.id).reduce((sum, lid) => sum + (counts[lid] || 0), 0),
+      })).sort((a, b) => b.count - a.count);
+
+      const by_tag = db.prepare(
+        `SELECT t.id, t.name, COUNT(i.id) AS count
+         FROM tags t
+         JOIN item_tags it ON it.tag_id = t.id
+         JOIN items i ON i.id = it.item_id AND i.deleted_at IS NULL
+         GROUP BY t.id ORDER BY count DESC, t.name`
+      ).all();
+
+      return sendJson(res, 200, {
+        item_count: totals.item_count || 0,
+        location_count,
+        tag_count,
+        taken_out: totals.taken_out || 0,
+        unlocated: totals.unlocated || 0,
+        trash_count,
+        priced_count: totals.priced_count || 0,
+        priced_total: totals.priced_total || 0,
+        by_room,
+        by_tag,
+      });
+    }
+
+    if (pathname === '/api/stats/unused' && req.method === 'GET') {
+      const days = Math.min(3650, Math.max(1, parseInt(url.searchParams.get('days') || '180', 10) || 180));
+      const rows = db.prepare(
+        `SELECT *, CAST(julianday('now','localtime') - julianday(COALESCE(last_confirmed_at, created_at)) AS INTEGER) AS days_since
+         FROM items
+         WHERE deleted_at IS NULL
+           AND COALESCE(last_confirmed_at, created_at) <= datetime('now','localtime', ?)
+         ORDER BY COALESCE(last_confirmed_at, created_at) ASC
+         LIMIT 100`
+      ).all(`-${days} days`);
+      return sendJson(res, 200, { days, items: rows.map((r) => ({ ...itemView(r), days_since: r.days_since })) });
+    }
+
+    if (pathname === '/api/events' && req.method === 'GET') {
+      const limit = Math.min(200, Math.max(1, parseInt(url.searchParams.get('limit') || '20', 10) || 20));
+      const rows = db.prepare(
+        `SELECT e.*, i.name AS item_name FROM events e LEFT JOIN items i ON i.id = e.item_id
+         ORDER BY e.id DESC LIMIT ?`
+      ).all(limit).map((e) => ({
+        id: e.id,
+        item_id: e.item_id,
+        item_name: e.item_name,
+        type: e.type,
+        from_location_id: e.from_location_id,
+        to_location_id: e.to_location_id,
+        from_path: e.from_location_id ? locationPath(e.from_location_id) : null,
+        to_path: e.to_location_id ? locationPath(e.to_location_id) : null,
+        detail: e.detail ? JSON.parse(e.detail) : null,
+        created_at: e.created_at,
+      }));
+      return sendJson(res, 200, rows);
+    }
+
+    // ---------- 物品关联（双向链接；存单向，查询时两个方向都算） ----------
+    const itemLinksMatch = /^\/api\/items\/(\d+)\/links$/.exec(pathname);
+    if (itemLinksMatch) {
+      const id = Number(itemLinksMatch[1]);
+      const row = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
+      if (!row) return sendJson(res, 404, { error: '没找到这件东西' });
+      if (req.method === 'POST') {
+        const body = await readJson(req);
+        const otherId = Number(body.linked_item_id || 0);
+        if (!otherId || otherId === id) return sendJson(res, 400, { error: '不能关联自己' });
+        const other = db.prepare('SELECT * FROM items WHERE id = ? AND deleted_at IS NULL').get(otherId);
+        if (!other) return sendJson(res, 404, { error: '要关联的东西不存在' });
+        const existing = db.prepare(
+          'SELECT 1 FROM item_links WHERE (item_id = ? AND linked_item_id = ?) OR (item_id = ? AND linked_item_id = ?)'
+        ).get(id, otherId, otherId, id);
+        if (!existing) {
+          db.prepare('INSERT INTO item_links (item_id, linked_item_id) VALUES (?, ?)').run(id, otherId);
+          logEvent('updated', id, { detail: { fields: ['links'], linked_item_id: otherId } });
+        }
+        return sendJson(res, 200, detailView(row));
+      }
+      if (req.method === 'DELETE') {
+        const otherId = Number(url.searchParams.get('linked_item_id') || 0);
+        db.prepare(
+          'DELETE FROM item_links WHERE (item_id = ? AND linked_item_id = ?) OR (item_id = ? AND linked_item_id = ?)'
+        ).run(id, otherId, otherId, id);
+        logEvent('updated', id, { detail: { fields: ['links'], unlinked_item_id: otherId } });
+        return sendJson(res, 200, detailView(row));
+      }
     }
 
     const itemMatch = /^\/api\/items\/(\d+)(\/restore)?$/.exec(pathname);
@@ -365,8 +915,10 @@ const server = http.createServer(async (req, res) => {
       const id = Number(itemMatch[1]);
       const row = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
       if (!row) return sendJson(res, 404, { error: '没找到这件东西' });
+      if (req.method === 'GET') return sendJson(res, 200, detailView(row));
       if (itemMatch[2] === '/restore' && req.method === 'POST') {
         db.prepare("UPDATE items SET deleted_at = NULL, updated_at = datetime('now','localtime') WHERE id = ?").run(id);
+        logEvent('restored', id);
         return sendJson(res, 200, itemView(db.prepare('SELECT * FROM items WHERE id = ?').get(id)));
       }
       if (req.method === 'PATCH') {
@@ -375,19 +927,38 @@ const server = http.createServer(async (req, res) => {
         if (!name) return sendJson(res, 400, { error: '名字不能为空' });
         const note = body.note !== undefined ? String(body.note).trim() : row.note;
         const locId = body.location_id !== undefined ? (body.location_id || null) : row.location_id;
+        const brand = body.brand !== undefined ? cleanText(body.brand) : row.brand;
+        const model = body.model !== undefined ? cleanText(body.model) : row.model;
+        let price = row.price;
+        if (body.price !== undefined) {
+          price = body.price === null || body.price === '' ? null : Number(body.price);
+          if (price !== null && !Number.isFinite(price)) return sendJson(res, 400, { error: '价格得是数字' });
+        }
         let photo = row.photo;
+        if (body.remove_photo) photo = null;
         if (body.photo_data_url) photo = savePhoto(body.photo_data_url);
+        const moved = String(locId) !== String(row.location_id);
         db.prepare(
-          "UPDATE items SET name = ?, note = ?, location_id = ?, photo = ?, updated_at = datetime('now','localtime') WHERE id = ?"
-        ).run(name, note, locId, photo, id);
+          `UPDATE items SET name = ?, note = ?, location_id = ?, photo = ?, brand = ?, model = ?, price = ?,
+           updated_at = datetime('now','localtime')${moved || body.confirm ? ", last_confirmed_at = datetime('now','localtime')" : ''}
+           WHERE id = ?`
+        ).run(name, note, locId, photo, brand, model, price, id);
+        if (row.photo && row.photo !== photo) fs.rmSync(path.join(PHOTO_DIR, row.photo), { force: true });
+        if (Array.isArray(body.tags)) setItemTags(id, body.tags);
+        if (moved) logEvent('moved', id, { from: row.location_id, to: locId });
+        else logEvent('updated', id, { detail: { fields: Object.keys(body).filter((k) => k !== 'photo_data_url') } });
         return sendJson(res, 200, itemView(db.prepare('SELECT * FROM items WHERE id = ?').get(id)));
       }
       if (req.method === 'DELETE') {
         if (url.searchParams.get('permanent') === '1') {
+          db.prepare('DELETE FROM item_tags WHERE item_id = ?').run(id);
+          db.prepare('DELETE FROM item_links WHERE item_id = ? OR linked_item_id = ?').run(id, id);
+          db.prepare('DELETE FROM events WHERE item_id = ?').run(id);
           db.prepare('DELETE FROM items WHERE id = ?').run(id);
           if (row.photo) fs.rmSync(path.join(PHOTO_DIR, row.photo), { force: true });
         } else {
           db.prepare("UPDATE items SET deleted_at = datetime('now','localtime') WHERE id = ?").run(id);
+          logEvent('deleted', id);
         }
         return sendJson(res, 200, { ok: true });
       }

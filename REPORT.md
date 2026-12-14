@@ -91,3 +91,61 @@ home-inventory-app/
   screenshots/
     01-home.png  02-add.png  03-search.png
 ```
+
+---
+
+# v0.2 开发报告（2026-12-15）
+
+在 v0.1 MVP 上按《放哪儿了-家庭存储仓库-全面方案.md》第 12 节顺序完成八个块，分支 `v0.2`，逐块提交，证据见 `docs/LEDGER.md`。
+
+## 做了什么
+
+1. **数据层**：幂等迁移（`locations` 加 photo/note/deleted_at；`items` 加 brand/model/price/status/last_confirmed_at；新建 tags/item_tags/item_links/events/embeddings）；事件日志 created/moved/updated/deleted/restored。**保留 v0.1 列名 `items.photo`**，旧库照片不丢。
+2. **位置拍照**：位置可拍照/换照片/去照片/备注；位置页卡片化带缩略图；录入与详情用带缩略图的位置选择器，可在选择器内新建房间/子位置。
+3. **扩展字段 + 标签**：品牌/型号/价格/标签/备注收进折叠「更多信息」；标签多选与快速新建；标签页（件数、删除、点击筛选）；搜索命中品牌/型号/标签名。
+4. **详情页 + 双链**：`GET /api/items/:id` 返回标签、关联、被关联；详情页集中展示；关联搜索选择器；两个方向都可取消。
+5. **找到了流程**：放回原处 / 换个位置 / 拿出来用了；「放回去」支持原位或换位置；列表与详情状态徽标；每次操作写事件。
+6. **统计页**：总览、按房间/标签分布（CSS 条形）、久未确认清单、最近动态、回收站件数。
+7. **图谱页**：`public/graph.js` 原生 canvas 力导向；三类节点/三类边；拖动、平移、缩放、点节点跳转；>300 件物品默认降级，可「显示全部」。
+8. **API/导出/清账**：README 补全端点清单；导出 ZIP 增加 tags/item_tags/item_links/events/metadata；演示数据升级（8 件物品、9 个标签、2 条关联、位置照片、200/300/320 天未确认样本）；截图更新。
+
+## 测试证据
+
+环境：macOS，Node v22.22.3；本地端口 18996/18997/18998/18999；Playwright Chromium 390×844。
+
+- **旧库升级**：v0.1 代码 + `SEED_DEMO=1` 生成旧库（含「厨房 › 吊柜」与“老库物品”），v0.2 直接启动同一数据目录：7 条旧物品全在，新列有默认值；重复启动无迁移报错。
+- **修复 v0.1 缺陷**：位置计数含子位置（玄关 1 件、卧室 2 件）；`?location_id=房间` 能列出子位置物品；删除仍有（含回收站）物品的位置被拒绝。
+- **API**：tags CRUD / 打去标签 / 关联增删（反向去重、禁止自关联）/ found 三分支 / return / stats / unused / events / graph / export 均逐条 curl 验证（见台账）。
+- **导出**：ZIP 含 metadata.json、locations/items/tags/item_tags/item_links/events JSON、app.db、13 张照片；Python `zipfile.testzip()` 返回 None。
+- **UI**：Playwright 走通录入（标签快速新建、位置选择器保留已填内容）、详情（关联/被关联）、找到了三分支、放回去、标签筛选、统计点击、图谱点「客厅」→「客厅 里有 2 件」、点「#手机」→「#手机 里有 2 件」；全程无 pageerror。
+- **图谱降级**：批量造到 313 件物品，默认 `shown_items=2, truncated=true`；`?full=1` 返回 326 节点/317 边，前端可渲染。
+
+截图在 `screenshots/`：01 首页、02 录入（更多信息展开）、03 搜索、04 详情、05 标签、06 统计、07 位置、08 图谱。
+
+## 未验证（诚实声明）
+
+- **Docker 镜像构建仍未实测**（本机无 Docker）；Dockerfile/compose 未改动，仍为 `node:24-alpine` 多架构、`/data` 卷、18765 端口。Node 24 下 `node:sqlite` 行为未实测（代码只使用 v0.1 相同 API）。
+- 手机真机双指缩放图谱未验证（Pointer Events 实现，桌面滚轮与按钮已验证）。
+- 家庭密码模式只做了代码路径保持，未在 v0.2 改动；建议部署时再走一遍登录。
+- SQLite 在 Node 22 下仍打印 ExperimentalWarning，属预期。
+
+## 文件清单（v0.2 增量）
+
+```
+server.js            # +迁移/事件/标签/关联/找到了/统计/图谱/导出升级/演示数据
+public/
+  index.html         # +位置卡片、标签、详情、统计、图谱样式与页签
+  app.js             # +位置选择器、标签、详情、找到流程、统计、图谱入口
+  graph.js           # 新增：零依赖 canvas 力导向图谱
+docs/LEDGER.md       # 新增：逐块开发台账与证据
+README.md            # 更新为 v0.2 功能与 API 清单
+REPORT.md            # 本文件追加 v0.2 章节
+screenshots/         # 8 张 390×844 截图（替换 v0.1 三张）
+package.json         # version 0.2.0
+```
+
+## 部署
+
+部署方式不变，仍见 README 的 UGOS Pro 步骤。升级已有 v0.1 部署时：备份 `data/` → 替换源码 → 重新构建启动，启动时自动迁移。
+
+版本号与是否开源/推送远程仓库仍由 yifeng 拍板；本次只在本地 `v0.2` 分支提交，未创建远程仓库、未推送。

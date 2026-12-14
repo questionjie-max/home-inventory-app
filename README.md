@@ -1,13 +1,27 @@
-# 放哪儿了 —— 极简家庭物品位置管理
+# 放哪儿了 —— 个人家庭存储仓库（v0.2）
 
 家里东西放哪了，记一下；要用时搜一下。
-只做四件事：**记位置、记物品（照片+名字+位置）、搜索、改位置**。
-没有分类、标签、数量、价格、保修、账号——录入成本最低，才能坚持用。
+物品是节点，位置、标签、关联物品是它的链接。
 
 - 单 Docker 容器，零第三方依赖（Node 24 内置 SQLite）
 - 数据 = 一个 SQLite 文件 + 一个照片文件夹，备份就是拷目录
 - 手机优先界面，iPhone Safari 打开，加到主屏幕当 App 用
 - 适配绿联 NAS（UGOS Pro Docker），ARM64（DH4300 Plus）和 x86 均可
+
+## 功能（v0.2）
+
+- **录入（默认三步）**：拍照（选填）→ 起名 → 选存储位置。品牌、型号、价格、标签、备注收在折叠的「更多信息」里，不填也能存。位置记住上次选择。
+- **位置**：两级封顶（房间 → 柜子/抽屉/箱子）。位置可拍照、改名、换照片、写备注；房间的件数自动含下面子位置。
+- **位置选择器**：录入和修改时用带缩略图的选择器，可现场新建房间/柜子。
+- **标签**：录入时多选 + 快速新建；标签页看全部标签与件数，点标签筛选物品，可删除标签。
+- **双链**：物品可关联其他物品（搜索添加、可移除）；详情页同时显示「关联物品」和「被关联」。
+- **详情页**：照片、位置路径、标签、品牌/型号/价格、备注、状态、最后确认时间、关联列表。
+- **找到了**（核心流程）：在详情页点「找到了」→ 放回原处 / 换个位置 / 拿出来用了；已拿出的显示徽标，可「放回去」（原位或换位置）。每次确认写入事件日志。
+- **统计页**：物品/位置/标签数、已拿出、未定位置、有价格物品总价（注明件数）、按房间/标签分布、久未确认清单（默认 180 天）、最近动态。
+- **图谱页**：canvas 力导向图，物品/位置/标签三类节点；可拖动、缩放、点节点跳转；物品超过 300 件时默认只显示有关联的物品，可手动「显示全部」。
+- **回收站**：软删除，可恢复、可彻底删除（连照片一起删）。
+- **导出备份**：一键下载 ZIP：`app.db` 快照 + `locations/items/tags/item_tags/item_links/events/metadata` JSON + 全部照片。
+- **家庭密码**：可选 `APP_PASSWORD`，HttpOnly cookie 记住一年，无多用户。
 
 ## 在绿联 NAS 上部署（UGOS Pro）
 
@@ -24,6 +38,7 @@
 6. 启动后手机连家里 WiFi，浏览器打开 `http://NAS的局域网IP:18765`
 
 > NAS 的局域网 IP 在绿联 App 或路由器后台能看到，建议在路由器里给 NAS 绑一个固定 IP，免得以后地址变了。
+> 想先看演示：把 compose 里的 `SEED_DEMO=0` 改成 `1`（仅空库时写入演示数据：8 件物品、标签、关联、不同确认时间、位置照片）。
 
 ### 可选：设置家庭密码
 默认局域网内免密打开。如果想加一道密码，编辑 compose 里这一行，去掉前面的 `#` 并改密码：
@@ -43,22 +58,25 @@ iPhone Safari 打开页面后：点底部**分享按钮 → 添加到主屏幕**
 
 ```
 data/
-  app.db      # SQLite 数据库（位置+物品记录）
-  photos/     # 物品照片
+  app.db      # SQLite 数据库（位置/物品/标签/关联/事件）
+  photos/     # 物品照片与位置照片
 ```
 
 备份方法任选其一：
 1. **拷目录**：把 `data/` 整个拷到电脑/移动硬盘。恢复时拷回来重启容器即可。
-2. **页面导出**：首页底部「导出备份（ZIP）」，下载一个包含数据库快照、JSON 清单和全部照片的 ZIP。
+2. **页面导出**：首页底部「导出备份（ZIP）」，含数据库快照、全部表 JSON 与照片。
 
 建议把 `data/` 纳入 NAS 已有的备份计划（如绿联的备份/同步任务）。
 
+**升级兼容**：v0.1 旧库直接启动 v0.2 会自动加列/建表（幂等），原有位置、物品、照片不丢；重复启动不报错。
+
 ## 日常用法
 
-- **记一件**：点大按钮 → 拍照（可不拍）→ 起名 → 选位置 → 记好了。连续录同一个抽屉时，位置会自动沿用上次的。
-- **位置**：两级封顶——房间 → 柜子/抽屉/箱子。录入时可现场新建，不用先去建好。
-- **找东西**：首页搜索框打名字（或备注、位置里的词），直接出照片和位置。
-- **挪地方了**：点开物品，改「放在哪」，保存。
+- **记一件**：点大按钮 → 拍照（可不拍）→ 起名 → 选位置 → 记好了。更多信息折叠在下面。
+- **位置**：两级封顶——房间 → 柜子/抽屉/箱子；位置页可给位置拍照、改名、加子位置。
+- **找东西**：首页搜索框打名字、品牌、型号、标签或位置里的词；标签页点标签也能筛。
+- **找到了**：点开物品 → 找到了 → 放回原处 / 换位置 / 拿出来用了。拿出来用的记得之后点「放回去」。
+- **关联**：详情页「＋ 关联一件」把相关物品串起来。
 - **删错了**：删除先进回收站，可恢复；回收站里可彻底删除。
 
 只记**容易忘的**：线材、工具、证件、备用钥匙、换季用品、说明书。天天用的东西不用记。
@@ -71,7 +89,7 @@ SEED_DEMO=1 node server.js  # 带演示数据启动（仅库为空时预置）
 APP_PASSWORD=xxx node server.js
 ```
 
-需要 Node ≥ 22.5（用到内置 `node:sqlite`）。
+需要 Node ≥ 22.5（用到内置 `node:sqlite`；Node 22 会有一条 ExperimentalWarning）。
 
 ## 环境变量
 
@@ -80,10 +98,54 @@ APP_PASSWORD=xxx node server.js
 | `PORT` | `18765` | 监听端口 |
 | `DATA_DIR` | `./data`（Docker 内 `/data`） | 数据目录 |
 | `APP_PASSWORD` | 空 | 设置后需输入家庭密码 |
-| `SEED_DEMO` | `0` | `1` 时且库为空则预置演示位置/物品 |
+| `SEED_DEMO` | `0` | `1` 时且库为空则预置演示位置/物品/标签/关联 |
+
+## API（v0.2，为二期 MCP 封装做准备）
+
+所有接口在启用 `APP_PASSWORD` 时都需要登录 cookie（`POST /api/login`），返回 JSON。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/me` | 是否开启密码、当前是否已登录 |
+| POST | `/api/login` | `{password}` 登录 |
+| GET | `/api/items?q=&tag=&location_id=&status=&trash=1` | 搜索/筛选（location_id 含子位置；q 匹配名字/备注/品牌/型号/标签/位置；status=taken_out 等） |
+| GET | `/api/items/:id` | 详情：物品 + tags + links（我关联的）+ backlinks（关联我的） |
+| POST | `/api/items` | 新建：`{name, location_id?, note?, brand?, model?, price?, tags?: [名字或 id], photo_data_url?}` |
+| PATCH | `/api/items/:id` | 修改（字段同上，`remove_photo: true` 可去照片；位置变化记 moved 事件） |
+| DELETE | `/api/items/:id` | 软删除进回收站；`?permanent=1` 彻底删除（清照片/标签/关联/事件） |
+| POST | `/api/items/:id/restore` | 从回收站恢复 |
+| POST | `/api/items/:id/found` | `{action: "keep"\|"move"\|"take_out", location_id?}` |
+| POST | `/api/items/:id/return` | `{location_id?}` 放回去（可同时改位置） |
+| POST / DELETE | `/api/items/:id/tags` | 打标签 `{tag_id}` 或 `{name}` / 去标签 `?tag_id=` |
+| POST / DELETE | `/api/items/:id/links` | 关联 `{linked_item_id}` / 取消关联 `?linked_item_id=` |
+| GET / POST | `/api/locations` | 列表（含 photo_url、path、item_count）/ 新建 `{name, parent_id?, note?, photo_data_url?}` |
+| PATCH / DELETE | `/api/locations/:id` | 改名/备注/照片 `{name?, note?, photo_data_url?, remove_photo?}` / 删除（有子位置或任何物品时拒绝，含回收站） |
+| GET / POST | `/api/tags` | 标签列表（含 item_count）/ 新建 `{name}` |
+| DELETE | `/api/tags/:id` | 删除标签（只解绑，不删物品） |
+| GET | `/api/stats` | 总览 + by_room + by_tag |
+| GET | `/api/stats/unused?days=180` | 久未确认清单（按 COALESCE(last_confirmed_at, created_at)） |
+| GET | `/api/events?limit=20` | 最近动态（事件 + 物品名 + 新旧位置路径） |
+| GET | `/api/graph?full=1` | 图谱节点与边；物品 > 300 件默认只返回有关联的物品 |
+| GET | `/api/export` | 导出 ZIP |
+| GET | `/photos/:file` | 照片文件（需登录） |
+
+示例：
+
+```bash
+curl -s 'http://localhost:18765/api/items?q=华为'
+curl -s 'http://localhost:18765/api/items/7'
+curl -s -X POST http://localhost:18765/api/items -H 'Content-Type: application/json' \
+  -d '{"name":"华为手机","brand":"华为","model":"Mate 60","price":5999,"tags":["手机"],"location_id":6}'
+curl -s -X POST http://localhost:18765/api/items/7/found -H 'Content-Type: application/json' \
+  -d '{"action":"take_out"}'
+curl -s 'http://localhost:18765/api/stats/unused?days=180'
+```
+
+事件类型：`created / moved / found / taken_out / returned / updated / deleted / restored`。
 
 ## 安全说明
 
 - 设计为**局域网内使用**。不要把 18765 端口直接映射到公网。
 - 不在家想查：用 Tailscale 组网，或绿联自带的远程访问，不要裸奔公网。
 - 家庭密码是简单的一道门（cookie 校验），不是多用户权限体系。
+- 不接任何外部 AI / 向量服务；`embeddings` 表已建好但为空，第三期再议。

@@ -1,0 +1,319 @@
+# 开发台账 —— 放哪儿了 v0.2
+
+> 记录每一块的改动、证据、未验证项。对应《放哪儿了-家庭存储仓库-全面方案.md》第 12 节。
+> 基线：v0.1 MVP（commit `chore: v0.1 MVP baseline`，来自交付 zip）。
+> 分支：`v0.2`（本地 git，按方案“一块一提交、自合”执行；未建远程仓库、未推送）。
+
+## 环境
+
+- 开发机：macOS，Node v22.22.3（`node:sqlite` 有 ExperimentalWarning，功能正常）
+- 目标运行时：Docker `node:24-alpine`（ARM64）
+- 测试数据目录：`/tmp/fnl-v01-data`（v0.1 旧库样本）、`/tmp/fnl-v02-data`（升级后）
+- 本地测试端口：18997 / 18998 / 18999（不占用正式 18765）
+
+---
+
+## 第 1 块：数据层迁移 + events + 位置计数修复
+
+状态：**完成**
+
+### 改动
+
+- `server.js`
+  - 启动迁移 `migrate()`：`locations` 加 `photo/note/deleted_at`；`items` 加 `brand/model/price/status/last_confirmed_at`；新建 `tags/item_tags/item_links/events/embeddings` 表与索引。全部 `pragma_table_info` 检查 + `ALTER TABLE`，幂等。
+  - **不改 v0.1 列名**：继续用 `items.photo`、`locations` 原列，避免旧库照片丢失。
+  - 事件日志 `logEvent()`：`created / moved / updated / deleted / restored` 已落。`found / taken_out / returned` 留给第 5 块。
+  - 修 bug：位置物品计数改为「本位置 + 直属子位置」合计；`?location_id=` 筛选同样包含子位置（房间点进去能列出下属抽屉的物品）。
+  - 修 bug：删除位置时把回收站物品也计入占用，避免恢复物品后位置路径为空；位置改为软删除。
+  - 位置 PATCH（改名/备注/照片）与照片清理逻辑。
+  - `itemView` 输出新字段；物品列表带 `tags`（第 3 块会用）。
+
+### 证据
+
+旧库样本：v0.1 代码 + `SEED_DEMO=1` 生成，另建「厨房 › 吊柜」并加“老库物品”（id=7）。用 v0.2 直接启动同一数据目录：
+
+```
+[boot] 放哪儿了 listening on http://0.0.0.0:18997  data=/tmp/fnl-v02-data
+升级后 locations 计数：玄关 1 / 卧室 2 / 厨房 1 / 厨房 › 吊柜 1（修复前房间均为 0）
+GET /api/items?location_id=1  → ["备用钥匙"]（修复前为空）
+GET /api/items               → 7 条 v0.1 旧数据全部在，新列有默认值
+```
+
+事件链（新建 id=8 → 改位置 12→11 → 软删除 → 恢复）：
+
+```
+created  to=12
+moved    from=12 to=11
+deleted
+restored
+```
+
+重复启动（第二次 `node server.js` 同一库）：无迁移报错，位置/物品数据不变。
+
+删除保护：对仍有（回收站）物品的位置 12 调 DELETE → `400 {"error":"这个位置下面还有东西，先挪走再删"}`。
+
+表结构：`items` 13 列、`locations` 7 列，新表 `tags/item_tags/item_links/events/embeddings` 均存在。
+
+### 未验证 / 已知
+
+- Docker 镜像仍未构建（本机无 Docker）；Node 24 下 `node:sqlite` 行为未实测，代码只用了 v0.1 已有的同一套 API。
+- 旧库里的历史物品没有补 `created` 事件（设计如此：事件日志只记录升级后的行为；旧物品的“久未确认”回退到 `created_at`）。
+- `GET /api/items/:id` 详情端点尚未实现（第 4 块）。
+
+---
+
+## 第 2 块：位置拍照 + 位置管理
+
+状态：**完成**
+
+### 改动
+
+- 后端（第 1 块已铺好，本块补全）：`POST/PATCH /api/locations` 接受 `photo_data_url`、`remove_photo`、`note`；换照片时删除旧文件；`GET /api/locations` 返回 `photo_url`。
+- 前端 `public/app.js`
+  - 位置页改为卡片：房间/子位置均显示缩略图（无照片用 🚪/🗄️ 占位）、件数、备注；每个房间下可直接「＋ 加柜子/抽屉/箱子」。
+  - 位置页每个位置有 ✏️，可改名、换照片、去照片、改备注。
+  - 录入/详情里的位置 `<select>` 换成带缩略图的选择器：点开列出全部房间与子位置（带图），可在选择器里现场新建房间/子位置，取消可返回且保留已填内容。
+  - 新建房间表单支持同时建一个子位置（沿用 v0.1 能力）并给房间拍照。
+- `index.html`：新增位置卡片、缩略图、选择器样式。
+
+### 证据
+
+Playwright（390×844，演示库）走查：
+
+- 位置页截图 `/tmp/pw-locations.png`：玄关缩略图为上传的蓝色 PNG；房间件数含子位置（玄关 1 件，鞋柜抽屉 1 件）。
+- 位置编辑截图 `/tmp/pw-loc-edit.png`：照片预览、换照片、备注、去照片。
+- 录入选择器截图 `/tmp/pw-picker.png`：每个位置带缩略图；「＋ 在「玄关」里加柜子/箱子」「＋ 新房间」。
+- E2E：录入「测试相机」→ 选择器选「书房 › 书桌抽屉」→ 名字保留 → 保存成功，`GET /api/items?q=测试相机` 返回 `书房 › 书桌抽屉`。
+- E2E：位置页新建「储物间」+ 子位置「货架」+ 上传照片 → API 返回 `储物间 /photos/<ts>.jpg`，子位置无照片正常。
+- `node --check public/app.js` 通过；Playwright 无 pageerror。
+
+### 未验证 / 已知
+
+- 位置照片同样走前端 canvas 压缩（最长边 1280、JPEG），但位置照片刚建时子位置不能单独拍照（可建好后 ✏️ 补）。
+- 位置删除仍没有 UI 入口（v0.1 也没有）；API 已具备，避免误删先不放。
+
+---
+
+## 第 3 块：物品扩展字段 + 标签
+
+状态：**完成**
+
+### 改动
+
+- 后端
+  - `POST/PATCH /api/items` 接受 `brand/model/price/tags`；`tags` 支持 id、名字或 `{id,name}`，不存在的名字自动建标签；整体替换。
+  - `GET /api/tags`（含非删除物品数）、`POST /api/tags`、`DELETE /api/tags/:id`。
+  - `POST/DELETE /api/items/:id/tags`（单个打/去标签）。
+  - `GET /api/items?tag=` 筛选；搜索命中品牌、型号、标签名（此前已有名字/备注/位置）。
+  - 标签变化写 `updated` 事件。
+- 前端
+  - 录入/详情表单把品牌、型号、价格、标签、备注收进折叠的「更多信息」；标签支持多选与输入框快速新建（新建后自动选中）。
+  - 新增「标签」页：标签列表 + 物品数 + 删除；点标签筛选物品，列表标题显示 `#标签 里有 N 件`。
+  - 物品卡片显示标签小徽章。
+  - 顶部标签栏改为可横向滚动，为后续统计/图谱页留位。
+
+### 证据
+
+API：
+
+```
+POST /api/items {name:华为手机, brand:华为, model:Mate 60, price:5999, tags:[手机,数码], location_id:6}
+→ 201，tags 返回 [{id:1,手机},{id:2,数码}]
+GET /api/tags → 手机 1 件、数码 1 件
+GET /api/items?q=华为     → 命中（品牌）
+GET /api/items?q=数码     → 命中（标签名）
+GET /api/items?tag=1      → 华为手机
+POST /api/tags {冬衣} → id=3；POST /api/items/7/tags {tag_id:3} 成功；DELETE 后 tags 恢复为 手机/数码
+```
+
+UI（Playwright 390×844）：
+
+- 录入「索尼耳机」展开更多信息，填品牌/型号/价格，勾「手机」并新建「音频」→ 新建标签自动选中；截图 `/tmp/pw-add-more.png`。
+- 标签页显示 手机 2 件 / 数码 1 件 / 音频 1 件；截图 `/tmp/pw-tags.png`。
+- 点「音频」→ 标题 `#音频 里有 1 件`；打开详情 → 品牌/型号/价格回显；改价 1999 保存，API 复查为 1999。
+- 无 pageerror，`node --check` 通过。
+
+### 未验证 / 已知
+
+- 标签重命名未做（方案只要求增删）。
+- 标签删除直接生效，确认框提示“物品不会被删，只去掉标签”。
+
+---
+
+## 第 4 块：详情页 + 双向关联
+
+状态：**完成**
+
+### 改动
+
+- 后端
+  - `GET /api/items/:id` 返回完整详情：物品字段 + 标签 + `links`（我关联的）+ `backlinks`（关联我的）。
+  - `POST /api/items/:id/links {linked_item_id}`、`DELETE /api/items/:id/links?linked_item_id=`；已存在反向关联时不重复建；取消关联时两个方向一起删；关联变化写 `updated` 事件。
+- 前端
+  - 物品详情页：照片、名字+状态徽标、位置路径、最后确认时间、标签、品牌/型号/价格、备注、「关联物品」「被关联」列表，可点进对方详情、可取消关联。
+  - 「＋ 关联一件」打开搜索选择器，排除自己与已关联项。
+  - 「编辑」进入表单（名字/位置/更多信息/标签），保存后回到详情；回收站物品详情保留恢复/彻底删除。
+- 物品列表点击改为按 id 拉详情，避免列表数据不全。
+
+### 证据
+
+```
+GET /api/items/7 → tags [手机,数码] links [] backlinks []
+POST /api/items/7/links {linked_item_id:1} → 7.links [备用钥匙]
+GET /api/items/1 → 1.backlinks [华为手机]
+POST /api/items/1/links {linked_item_id:7}（反向重复）→ 不新建
+POST /api/items/7/links {linked_item_id:7} → 400 不能关联自己
+DELETE /api/items/1/links?linked_item_id=7 → 两边 links/backlinks 都清空
+```
+
+UI（Playwright）：详情页截图 `/tmp/pw-detail-link.png`；关联选择器 `/tmp/pw-link-picker.png`；编辑页 `/tmp/pw-detail-edit.png`；打开「备用钥匙」显示「被关联：华为手机」`/tmp/pw-backlink.png`。无 pageerror。
+
+### 未验证 / 已知
+
+- 关联关系按“存单向、展示双向”实现；两个方向同时存在时会在两边各出现一次（去重只对完全相同的方向生效，反向添加会被忽略）。
+- 详情页尚未展示事件时间线（方案未要求，统计页有最近动态）。
+
+---
+
+## 第 5 块：找到了流程
+
+状态：**完成**
+
+### 改动
+
+- 后端
+  - `POST /api/items/:id/found {action: keep|move|take_out, location_id?}`
+    - `keep`：`status=in_place`、`last_confirmed_at=now`、事件 `found`
+    - `move`：校验新位置、更新 `location_id` 与确认时间、事件 `moved`（记 from/to）
+    - `take_out`：`status=taken_out`、事件 `taken_out`
+  - `POST /api/items/:id/return {location_id?}`：恢复 `in_place`、更新确认时间（可同时改位置）、事件 `returned`。
+  - 已软删除物品拒绝操作；非法 action / 缺位置返回 400。
+- 前端
+  - 详情页主按钮：位置正常时「找到了」，已拿出时「放回去」。
+  - 「找到了」三选一弹层：放回原处（显示当前位置）/ 换个位置（打开位置选择器）/ 拿出来用了（二次说明）。
+  - 「放回去」：放回原位 / 换个位置放回。
+  - 列表卡片左上角徽标：`已拿出` 或 `未定位置`；详情标题旁同样有徽标。
+  - 每次操作后刷新列表与详情。
+
+### 证据
+
+API（物品 7）：
+
+```
+found keep  → in_place, last_confirmed_at=2026-12-15 00:30:56, 事件 found
+found move {location_id:5} → 位置 书房, 事件 moved from=6 to=5
+found move 无位置 → 400 选一个新位置
+found take_out → taken_out, 事件 taken_out
+return {} → in_place, 位置不变, 事件 returned from=5 to=5
+return {location_id:6} → 位置 书房 › 书桌抽屉, 事件 returned from=5 to=6
+```
+
+UI（Playwright）：三分支弹层 `/tmp/pw-found-choice.png`；拿出后详情徽标与列表徽标（`/tmp/pw-takenout-list.png` 显示「已拿出」「未定位置」）；放回去弹层 `/tmp/pw-return-choice.png`；改位置后详情显示「客厅」。最终 API 状态 `in_place 客厅`。无 pageerror。
+
+### 未验证 / 已知
+
+- 「拿出来用了」不改变 `location_id`（保留最后已知位置），符合“知道它原来在哪”的用途。
+- 放回去目前没有“暂缓/稍后提醒”入口，属于二期 agent 提醒范畴。
+
+---
+
+## 第 6 块：统计页
+
+状态：**完成**
+
+### 改动
+
+- 后端
+  - `GET /api/stats`：物品数、位置数、标签数、已拿出、未定位置、回收站数、有价格件数与总价（仅统计有价格的，不假装是全部家当）；按房间（含子位置）与按标签分布。
+  - `GET /api/stats/unused?days=180`：按 `COALESCE(last_confirmed_at, created_at)` 升序，返回 `days_since`，上限 100 条。
+  - `GET /api/events?limit=20`：事件 + 物品名 + 新旧位置路径 + detail JSON。
+- 前端
+  - 新增「统计」页：6 个数字卡片、按房间/按标签条形图（纯 CSS，无图表库）、久未确认清单（点击进详情）、最近动态（点击进详情）、回收站件数。
+  - 顶部标签栏 5 个页签，横向可滚动。
+
+### 证据
+
+```
+GET /api/stats
+{ item_count:8, location_count:10, tag_count:3, taken_out:0, unlocated:1, trash_count:0,
+  priced_count:2, priced_total:7998,
+  by_room:[卧室2,客厅2,玄关1,阳台1,书房1],
+  by_tag:[手机2,数码1,音频1] }
+GET /api/stats/unused?days=180 → 电钻 712 天（测试库手工把 last_confirmed_at 改为 2025-01-01）
+GET /api/events?limit=5 → moved/returned/taken_out 等，带 from_path/to_path
+```
+
+UI（Playwright）：`/tmp/pw-stats.png`、`/tmp/pw-stats-bottom.png`；数字与 API 一致；点击久未确认「电钻」能打开详情。无 pageerror。
+
+### 未验证 / 已知
+
+- 统计为实时查询，未做缓存；家庭数据量级足够。
+- 久未确认清单只显示前 10 条（接口最多 100 条），完整清单留给二期 MCP 工具。
+
+---
+
+## 第 7 块：图谱页
+
+状态：**完成**
+
+### 改动
+
+- 后端 `GET /api/graph[?full=1]`：返回物品/房间/子位置/标签三类节点，以及物品—位置、物品—标签、物品—物品三类边；物品 > 300 件且未传 `full=1` 时，只返回“有关联（item_links）的物品”，并给出 `truncated/total_items/shown_items`。
+- 前端 `public/graph.js`（新文件，零依赖）：
+  - 原生 canvas 力导向：中心引力、节点斥力、边弹簧，跑约 300 帧后自然停住，拖动时局部加热。
+  - 三类节点颜色区分，节点大小随连接数；已拿出物品加红圈。
+  - 支持拖动节点、拖拽空白平移、滚轮/双指/按钮缩放、重置视图。
+  - 点击节点跳转：物品→详情，位置→该位置物品列表，标签→该标签物品列表。
+  - 降级提示与「显示全部」开关。
+- `index.html` 新增「图谱」页签、画布容器、图例与工具按钮；图谱页隐藏「＋记一件」浮动按钮。
+
+### 证据
+
+```
+GET /api/graph → nodes 21（room 5 / sublocation 5 / tag 3 / item 8），edges 12，truncated false
+批量插入到 313 件物品：
+  GET /api/graph          → nodes 15, shown_items 2, truncated true
+  GET /api/graph?full=1   → nodes 326, edges 317, shown_items 313
+```
+
+UI（Playwright 390×844）：
+
+- 图谱截图 `/tmp/pw-graph.png`；降级提示 `/tmp/pw-graph-truncated.png`；点「显示全部」后 313 件正常渲染 `/tmp/pw-graph-full.png`，无 pageerror。
+- 点击「客厅」节点 → 列表标题「客厅 里有 2 件」；点击「#手机」标签节点 → 「#手机 里有 2 件」。
+- 缩放按钮生效；初始直达 `?tab=graph` 时浮动按钮已隐藏。
+
+### 未验证 / 已知
+
+- 手机上的双指缩放未在真机验证（Playwright 只能模拟点击）；Pointer Events 实现，桌面滚轮已验证。
+- 300+ 节点全量显示时布局较慢但可用（约 2–3 秒稳定），默认降级避免此情况。
+- 房间节点在没有物品直接挂在房间本身时会呈孤立点（层级靠子位置承载），方案未要求房间—子位置边，未添加。
+
+---
+
+## 第 8 块：API 文档 + 导出升级 + 尾部清账
+
+状态：**完成**
+
+### 改动
+
+- 导出 ZIP 升级：`metadata.json`（版本/导出时间/各表条数）+ `locations/items/tags/item_tags/item_links/events` JSON + `app.db` 快照 + 全部照片。
+- README 重写为 v0.2：功能清单、部署步骤、备份内容、完整 API 端点表与 curl 示例、事件类型、升级兼容说明。
+- `package.json` 版本 0.2.0。
+- 演示数据升级：8 件物品（含华为手机/羽绒服）、9 个标签、2 条物品关联、5 张房间照片、200/300/320 天未确认样本；每件物品写 `created` 事件。
+- 截图重做 8 张（390×844）：首页、录入展开、搜索、详情、标签、统计、位置、图谱。
+- REPORT.md 追加 v0.2 章节（做了什么、测试证据、未验证项、文件清单、部署说明）。
+
+### 证据
+
+- 新库 `SEED_DEMO=1`：位置 10 个（5 个房间有照片）、物品 8 件、标签 9 个（冬衣/数码各 2 件）、关联 2 条；久未确认返回羽绒服 320 天、换季被子 300 天、电钻 200 天。
+- 导出 ZIP：metadata + 6 份表 JSON + app.db + 13 张照片，`zipfile.testzip()` 为 None；metadata counts 与库一致。
+- 密码模式（18995 端口 + `APP_PASSWORD`）：未登录 API/照片均 401；页面弹密码框；错密码提示「密码不对」；正确密码后显示 8 张卡片；无 pageerror。
+- 截图人工检查：面板无溢出、中文正常、按钮可点。
+
+### 未验证 / 已知
+
+- Docker 构建、Node 24 运行时、手机真机双指缩放，仍未验证（与 REPORT 一致）。
+- 导出仍在内存里拼完整 ZIP（v0.1 遗留），大照片库可能吃内存；v0.3 改为流式写盘。
+- `screenshots/02-add.png` 展示的是展开后的「更多信息」区域，照片/名字在弹层更上方（同一弹层，滚动可见）。
+
+---
