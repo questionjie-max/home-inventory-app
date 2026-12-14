@@ -251,3 +251,41 @@ UI（Playwright）：`/tmp/pw-stats.png`、`/tmp/pw-stats-bottom.png`；数字�
 - 久未确认清单只显示前 10 条（接口最多 100 条），完整清单留给二期 MCP 工具。
 
 ---
+
+## 第 7 块：图谱页
+
+状态：**完成**
+
+### 改动
+
+- 后端 `GET /api/graph[?full=1]`：返回物品/房间/子位置/标签三类节点，以及物品—位置、物品—标签、物品—物品三类边；物品 > 300 件且未传 `full=1` 时，只返回“有关联（item_links）的物品”，并给出 `truncated/total_items/shown_items`。
+- 前端 `public/graph.js`（新文件，零依赖）：
+  - 原生 canvas 力导向：中心引力、节点斥力、边弹簧，跑约 300 帧后自然停住，拖动时局部加热。
+  - 三类节点颜色区分，节点大小随连接数；已拿出物品加红圈。
+  - 支持拖动节点、拖拽空白平移、滚轮/双指/按钮缩放、重置视图。
+  - 点击节点跳转：物品→详情，位置→该位置物品列表，标签→该标签物品列表。
+  - 降级提示与「显示全部」开关。
+- `index.html` 新增「图谱」页签、画布容器、图例与工具按钮；图谱页隐藏「＋记一件」浮动按钮。
+
+### 证据
+
+```
+GET /api/graph → nodes 21（room 5 / sublocation 5 / tag 3 / item 8），edges 12，truncated false
+批量插入到 313 件物品：
+  GET /api/graph          → nodes 15, shown_items 2, truncated true
+  GET /api/graph?full=1   → nodes 326, edges 317, shown_items 313
+```
+
+UI（Playwright 390×844）：
+
+- 图谱截图 `/tmp/pw-graph.png`；降级提示 `/tmp/pw-graph-truncated.png`；点「显示全部」后 313 件正常渲染 `/tmp/pw-graph-full.png`，无 pageerror。
+- 点击「客厅」节点 → 列表标题「客厅 里有 2 件」；点击「#手机」标签节点 → 「#手机 里有 2 件」。
+- 缩放按钮生效；初始直达 `?tab=graph` 时浮动按钮已隐藏。
+
+### 未验证 / 已知
+
+- 手机上的双指缩放未在真机验证（Playwright 只能模拟点击）；Pointer Events 实现，桌面滚轮已验证。
+- 300+ 节点全量显示时布局较慢但可用（约 2–3 秒稳定），默认降级避免此情况。
+- 房间节点在没有物品直接挂在房间本身时会呈孤立点（层级靠子位置承载），方案未要求房间—子位置边，未添加。
+
+---

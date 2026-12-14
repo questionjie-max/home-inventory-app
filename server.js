@@ -683,6 +683,66 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, detailView(db.prepare('SELECT * FROM items WHERE id = ?').get(id)));
     }
 
+    // ---------- 图谱：物品 / 位置 / 标签 + 三类边 ----------
+    if (pathname === '/api/graph' && req.method === 'GET') {
+      const full = url.searchParams.get('full') === '1';
+      const items = db.prepare(
+        'SELECT id, name, location_id, status FROM items WHERE deleted_at IS NULL ORDER BY id'
+      ).all();
+      const locations = activeLocations();
+      const tags = db.prepare('SELECT id, name FROM tags ORDER BY name').all();
+      const links = db.prepare('SELECT item_id, linked_item_id FROM item_links').all();
+      const itemTags = db.prepare('SELECT item_id, tag_id FROM item_tags').all();
+
+      const linkedIds = new Set();
+      for (const l of links) { linkedIds.add(l.item_id); linkedIds.add(l.linked_item_id); }
+      const truncated = items.length > 300 && !full;
+      const shown = truncated ? items.filter((i) => linkedIds.has(i.id)) : items;
+      const shownIds = new Set(shown.map((i) => i.id));
+
+      const nodes = [];
+      const edges = [];
+      for (const l of locations) {
+        nodes.push({
+          id: `loc:${l.id}`, kind: l.parent_id ? 'sublocation' : 'room', label: l.name,
+          location_id: l.id,
+        });
+      }
+      for (const t of tags) {
+        nodes.push({ id: `tag:${t.id}`, kind: 'tag', label: t.name, tag_id: t.id });
+      }
+      for (const i of shown) {
+        nodes.push({ id: `item:${i.id}`, kind: 'item', label: i.name, item_id: i.id, status: i.status });
+        if (i.location_id) edges.push({ source: `item:${i.id}`, target: `loc:${i.location_id}` });
+      }
+      for (const it of itemTags) {
+        if (shownIds.has(it.item_id)) edges.push({ source: `item:${it.item_id}`, target: `tag:${it.tag_id}` });
+      }
+      const seen = new Set();
+      for (const l of links) {
+        if (!shownIds.has(l.item_id) || !shownIds.has(l.linked_item_id)) continue;
+        const key = [l.item_id, l.linked_item_id].sort((a, b) => a - b).join('-');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        edges.push({ source: `item:${l.item_id}`, target: `item:${l.linked_item_id}` });
+      }
+      const locationIds = new Set(locations.map((l) => l.id));
+      const tagIds = new Set(tags.map((t) => t.id));
+      return sendJson(res, 200, {
+        nodes,
+        edges: edges.filter((e) => {
+          const ok = (id) => id.startsWith('item:')
+            ? shownIds.has(Number(id.slice(5)))
+            : id.startsWith('loc:') ? locationIds.has(Number(id.slice(4))) : tagIds.has(Number(id.slice(4)));
+          return ok(e.source) && ok(e.target);
+        }),
+        total_items: items.length,
+        shown_items: shown.length,
+        truncated,
+        threshold: 300,
+      });
+    }
+
     // ---------- 统计 / 久未确认 / 最近动态 ----------
     if (pathname === '/api/stats' && req.method === 'GET') {
       const totals = db.prepare(

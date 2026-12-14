@@ -416,12 +416,68 @@ function renderLocations() {
   if (addBtn) addBtn.addEventListener('click', () => openLocationForm({ parentId: null }));
 }
 
+let graphCtl = null;
+
+function stopGraph() {
+  if (graphCtl) { graphCtl.destroy(); graphCtl = null; }
+}
+
 async function render() {
   await Promise.all([loadLocations(), loadTags()]);
+  if (currentTab !== 'graph') stopGraph();
   if (currentTab === 'locations') renderLocations();
   else if (currentTab === 'tags') renderTags();
   else if (currentTab === 'stats') await renderStats();
+  else if (currentTab === 'graph') await renderGraphPage();
   else await renderItems();
+}
+
+// ---------- 图谱页 ----------
+async function renderGraphPage(showAll = false) {
+  stopGraph();
+  main.innerHTML = `
+    <div class="graph-wrap">
+      <canvas id="graph-canvas"></canvas>
+      <div class="graph-tools">
+        <button id="graph-zoom-in" title="放大">＋</button>
+        <button id="graph-zoom-out" title="缩小">－</button>
+        <button id="graph-reset" title="重置视图">⟲</button>
+      </div>
+      <div class="graph-legend">
+        <span><i class="dot item"></i>物品</span>
+        <span><i class="dot room"></i>位置</span>
+        <span><i class="dot tag"></i>标签</span>
+      </div>
+      <div class="graph-note" id="graph-note">加载中…</div>
+    </div>`;
+  const data = await api('/api/graph' + (showAll ? '?full=1' : ''));
+  const canvas = $('#graph-canvas');
+  graphCtl = window.drawGraph(canvas, data, {
+    onNodeClick(node) {
+      if (node.kind === 'item') openItemDetail(node.item_id);
+      else if (node.kind === 'tag') {
+        filterTagId = node.tag_id;
+        filterLocationId = null;
+        switchTab('items');
+      } else {
+        filterLocationId = node.location_id;
+        filterTagId = null;
+        switchTab('items');
+      }
+    },
+  });
+  $('#graph-zoom-in').addEventListener('click', () => graphCtl && graphCtl.zoomIn());
+  $('#graph-zoom-out').addEventListener('click', () => graphCtl && graphCtl.zoomOut());
+  $('#graph-reset').addEventListener('click', () => graphCtl && graphCtl.reset());
+  window.__graph = graphCtl;
+  const note = $('#graph-note');
+  if (data.truncated) {
+    note.innerHTML = `共 ${data.total_items} 件，只显示有关联的 ${data.shown_items} 件
+      <button class="link-btn" id="graph-show-all">显示全部</button>`;
+    $('#graph-show-all').addEventListener('click', () => renderGraphPage(true));
+  } else {
+    note.innerHTML = `${data.total_items} 件物品 · 点节点查看，拖动整理`;
+  }
 }
 
 // ---------- 统计页 ----------
@@ -537,7 +593,7 @@ function renderTags() {
 }
 
 function syncTabs() {
-  for (const t of ['items', 'locations', 'tags', 'stats', 'trash']) {
+  for (const t of ['items', 'locations', 'tags', 'stats', 'graph', 'trash']) {
     const el = $('#tab-' + t);
     if (el) el.classList.toggle('active', t === currentTab);
   }
@@ -547,7 +603,7 @@ function switchTab(tab) {
   currentTab = tab;
   if (tab !== 'items') filterLocationId = null;
   syncTabs();
-  $('#btn-add').style.display = tab === 'trash' ? 'none' : '';
+  $('#btn-add').style.display = (tab === 'trash' || tab === 'graph') ? 'none' : '';
   render().catch((e) => toast(e.message));
 }
 
@@ -559,6 +615,7 @@ $('#tab-items').addEventListener('click', () => {
 $('#tab-locations').addEventListener('click', () => switchTab('locations'));
 $('#tab-tags').addEventListener('click', () => { filterTagId = null; switchTab('tags'); });
 $('#tab-stats').addEventListener('click', () => switchTab('stats'));
+$('#tab-graph').addEventListener('click', () => switchTab('graph'));
 $('#tab-trash').addEventListener('click', () => switchTab('trash'));
 
 let searchTimer;
@@ -1092,6 +1149,7 @@ async function checkAuth() {
     if (params.get('q')) $('#search').value = params.get('q');
     if (params.get('tab')) currentTab = params.get('tab');
     syncTabs();
+    $('#btn-add').style.display = (currentTab === 'trash' || currentTab === 'graph') ? 'none' : '';
     await render();
     if (location.hash === '#add') openAdd();
   } catch (e) {

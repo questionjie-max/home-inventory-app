@@ -260,6 +260,26 @@
   .event-text { flex: 1; font-size: 13px; color: #444; overflow: hidden; text-overflow: ellipsis;
     white-space: nowrap; }
   .event-time { font-size: 11px; color: #aaa; white-space: nowrap; flex: 0 0 auto; }
+  /* v0.2 图谱页 */
+  .graph-wrap { position: relative; height: calc(100vh - 235px); min-height: 400px;
+    border-radius: 16px; overflow: hidden; background: #f6f7f9;
+    box-shadow: inset 0 0 0 1px #e8eaed; }
+  #graph-canvas { width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  .graph-tools { position: absolute; right: 10px; top: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .graph-tools button { width: 38px; height: 38px; border: none; border-radius: 10px;
+    background: rgba(255,255,255,.95); box-shadow: 0 1px 4px rgba(0,0,0,.12);
+    font-family: inherit; font-size: 16px; cursor: pointer; }
+  .graph-legend { position: absolute; left: 10px; bottom: 10px; display: flex; gap: 10px;
+    background: rgba(255,255,255,.9); border-radius: 10px; padding: 6px 10px;
+    font-size: 12px; color: #555; }
+  .graph-legend .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+    margin-right: 3px; }
+  .graph-legend .dot.item { background: #2563eb; }
+  .graph-legend .dot.room { background: #f59e0b; }
+  .graph-legend .dot.tag { background: #10b981; }
+  .graph-note { position: absolute; left: 10px; top: 10px; max-width: 230px;
+    background: rgba(255,255,255,.92); border-radius: 10px; padding: 6px 10px;
+    font-size: 12px; color: #555; line-height: 1.5; }
 </style>
 </head>
 <body>
@@ -271,6 +291,7 @@
     <button class="tab" id="tab-locations">位置</button>
     <button class="tab" id="tab-tags">标签</button>
     <button class="tab" id="tab-stats">统计</button>
+    <button class="tab" id="tab-graph">图谱</button>
     <button class="tab" id="tab-trash">回收站</button>
   </div>
 </header>
@@ -286,6 +307,7 @@
 
 <div class="toast" id="toast"></div>
 
+<script src="/graph.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
