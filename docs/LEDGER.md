@@ -139,3 +139,80 @@ UI（Playwright 390×844）：
 - 标签删除直接生效，确认框提示“物品不会被删，只去掉标签”。
 
 ---
+
+## 第 4 块：详情页 + 双向关联
+
+状态：**完成**
+
+### 改动
+
+- 后端
+  - `GET /api/items/:id` 返回完整详情：物品字段 + 标签 + `links`（我关联的）+ `backlinks`（关联我的）。
+  - `POST /api/items/:id/links {linked_item_id}`、`DELETE /api/items/:id/links?linked_item_id=`；已存在反向关联时不重复建；取消关联时两个方向一起删；关联变化写 `updated` 事件。
+- 前端
+  - 物品详情页：照片、名字+状态徽标、位置路径、最后确认时间、标签、品牌/型号/价格、备注、「关联物品」「被关联」列表，可点进对方详情、可取消关联。
+  - 「＋ 关联一件」打开搜索选择器，排除自己与已关联项。
+  - 「编辑」进入表单（名字/位置/更多信息/标签），保存后回到详情；回收站物品详情保留恢复/彻底删除。
+- 物品列表点击改为按 id 拉详情，避免列表数据不全。
+
+### 证据
+
+```
+GET /api/items/7 → tags [手机,数码] links [] backlinks []
+POST /api/items/7/links {linked_item_id:1} → 7.links [备用钥匙]
+GET /api/items/1 → 1.backlinks [华为手机]
+POST /api/items/1/links {linked_item_id:7}（反向重复）→ 不新建
+POST /api/items/7/links {linked_item_id:7} → 400 不能关联自己
+DELETE /api/items/1/links?linked_item_id=7 → 两边 links/backlinks 都清空
+```
+
+UI（Playwright）：详情页截图 `/tmp/pw-detail-link.png`；关联选择器 `/tmp/pw-link-picker.png`；编辑页 `/tmp/pw-detail-edit.png`；打开「备用钥匙」显示「被关联：华为手机」`/tmp/pw-backlink.png`。无 pageerror。
+
+### 未验证 / 已知
+
+- 关联关系按“存单向、展示双向”实现；两个方向同时存在时会在两边各出现一次（去重只对完全相同的方向生效，反向添加会被忽略）。
+- 详情页尚未展示事件时间线（方案未要求，统计页有最近动态）。
+
+---
+
+## 第 5 块：找到了流程
+
+状态：**完成**
+
+### 改动
+
+- 后端
+  - `POST /api/items/:id/found {action: keep|move|take_out, location_id?}`
+    - `keep`：`status=in_place`、`last_confirmed_at=now`、事件 `found`
+    - `move`：校验新位置、更新 `location_id` 与确认时间、事件 `moved`（记 from/to）
+    - `take_out`：`status=taken_out`、事件 `taken_out`
+  - `POST /api/items/:id/return {location_id?}`：恢复 `in_place`、更新确认时间（可同时改位置）、事件 `returned`。
+  - 已软删除物品拒绝操作；非法 action / 缺位置返回 400。
+- 前端
+  - 详情页主按钮：位置正常时「找到了」，已拿出时「放回去」。
+  - 「找到了」三选一弹层：放回原处（显示当前位置）/ 换个位置（打开位置选择器）/ 拿出来用了（二次说明）。
+  - 「放回去」：放回原位 / 换个位置放回。
+  - 列表卡片左上角徽标：`已拿出` 或 `未定位置`；详情标题旁同样有徽标。
+  - 每次操作后刷新列表与详情。
+
+### 证据
+
+API（物品 7）：
+
+```
+found keep  → in_place, last_confirmed_at=2026-12-15 00:30:56, 事件 found
+found move {location_id:5} → 位置 书房, 事件 moved from=6 to=5
+found move 无位置 → 400 选一个新位置
+found take_out → taken_out, 事件 taken_out
+return {} → in_place, 位置不变, 事件 returned from=5 to=5
+return {location_id:6} → 位置 书房 › 书桌抽屉, 事件 returned from=5 to=6
+```
+
+UI（Playwright）：三分支弹层 `/tmp/pw-found-choice.png`；拿出后详情徽标与列表徽标（`/tmp/pw-takenout-list.png` 显示「已拿出」「未定位置」）；放回去弹层 `/tmp/pw-return-choice.png`；改位置后详情显示「客厅」。最终 API 状态 `in_place 客厅`。无 pageerror。
+
+### 未验证 / 已知
+
+- 「拿出来用了」不改变 `location_id`（保留最后已知位置），符合“知道它原来在哪”的用途。
+- 放回去目前没有“暂缓/稍后提醒”入口，属于二期 agent 提醒范畴。
+
+---

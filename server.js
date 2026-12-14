@@ -204,6 +204,32 @@ function activeLocations() {
   return db.prepare('SELECT * FROM locations WHERE deleted_at IS NULL ORDER BY parent_id IS NOT NULL, id').all();
 }
 
+// 详情页用的完整视图：物品 + 标签 + 关联（我关联的）+ 被关联（关联我的）
+function detailView(row) {
+  const brief = (r) => ({
+    id: r.id,
+    name: r.name,
+    photo_url: r.photo ? `/photos/${r.photo}` : null,
+    location_path: locationPath(r.location_id),
+    status: r.status || 'in_place',
+    deleted_at: r.deleted_at || null,
+  });
+  const links = db.prepare(
+    `SELECT i.* FROM item_links l JOIN items i ON i.id = l.linked_item_id
+     WHERE l.item_id = ? AND i.deleted_at IS NULL ORDER BY i.name`
+  ).all(row.id).map(brief);
+  const backlinks = db.prepare(
+    `SELECT i.* FROM item_links l JOIN items i ON i.id = l.item_id
+     WHERE l.linked_item_id = ? AND i.deleted_at IS NULL ORDER BY i.name`
+  ).all(row.id).map(brief);
+  return {
+    ...itemView(row),
+    tags: tagsForItems([row.id])[row.id] || [],
+    links,
+    backlinks,
+  };
+}
+
 function cleanText(v) {
   const s = String(v ?? '').trim();
   return s || null;
@@ -611,11 +637,89 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    // ---------- 找到了 / 放回去 ----------
+    const itemActionMatch = /^\/api\/items\/(\d+)\/(found|return)$/.exec(pathname);
+    if (itemActionMatch && req.method === 'POST') {
+      const id = Number(itemActionMatch[1]);
+      const row = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
+      if (!row || row.deleted_at) return sendJson(res, 404, { error: '没找到这件东西' });
+      const body = await readJson(req);
+      const now = "datetime('now','localtime')";
+      const requireLocation = (locId) => {
+        if (!locId) return null;
+        return db.prepare('SELECT id FROM locations WHERE id = ? AND deleted_at IS NULL').get(Number(locId));
+      };
+
+      if (itemActionMatch[2] === 'found') {
+        const action = body.action || 'keep';
+        if (action === 'keep') {
+          db.prepare(`UPDATE items SET status = 'in_place', last_confirmed_at = ${now},
+            updated_at = ${now} WHERE id = ?`).run(id);
+          logEvent('found', id, { to: row.location_id, detail: { action: 'keep' } });
+        } else if (action === 'move') {
+          if (!body.location_id) return sendJson(res, 400, { error: '选一个新位置' });
+          const loc = requireLocation(body.location_id);
+          if (!loc) return sendJson(res, 400, { error: '新位置不存在' });
+          db.prepare(`UPDATE items SET status = 'in_place', location_id = ?, last_confirmed_at = ${now},
+            updated_at = ${now} WHERE id = ?`).run(loc.id, id);
+          logEvent('moved', id, { from: row.location_id, to: loc.id, detail: { source: 'found' } });
+        } else if (action === 'take_out') {
+          db.prepare(`UPDATE items SET status = 'taken_out', updated_at = ${now} WHERE id = ?`).run(id);
+          logEvent('taken_out', id, { from: row.location_id });
+        } else {
+          return sendJson(res, 400, { error: '不认识的操作' });
+        }
+      } else {
+        let newLocId = row.location_id;
+        if (body.location_id !== undefined && body.location_id !== null) {
+          const loc = requireLocation(body.location_id);
+          if (!loc) return sendJson(res, 400, { error: '位置不存在' });
+          newLocId = loc.id;
+        }
+        db.prepare(`UPDATE items SET status = 'in_place', location_id = ?, last_confirmed_at = ${now},
+          updated_at = ${now} WHERE id = ?`).run(newLocId, id);
+        logEvent('returned', id, { from: row.location_id, to: newLocId });
+      }
+      return sendJson(res, 200, detailView(db.prepare('SELECT * FROM items WHERE id = ?').get(id)));
+    }
+
+    // ---------- 物品关联（双向链接；存单向，查询时两个方向都算） ----------
+    const itemLinksMatch = /^\/api\/items\/(\d+)\/links$/.exec(pathname);
+    if (itemLinksMatch) {
+      const id = Number(itemLinksMatch[1]);
+      const row = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
+      if (!row) return sendJson(res, 404, { error: '没找到这件东西' });
+      if (req.method === 'POST') {
+        const body = await readJson(req);
+        const otherId = Number(body.linked_item_id || 0);
+        if (!otherId || otherId === id) return sendJson(res, 400, { error: '不能关联自己' });
+        const other = db.prepare('SELECT * FROM items WHERE id = ? AND deleted_at IS NULL').get(otherId);
+        if (!other) return sendJson(res, 404, { error: '要关联的东西不存在' });
+        const existing = db.prepare(
+          'SELECT 1 FROM item_links WHERE (item_id = ? AND linked_item_id = ?) OR (item_id = ? AND linked_item_id = ?)'
+        ).get(id, otherId, otherId, id);
+        if (!existing) {
+          db.prepare('INSERT INTO item_links (item_id, linked_item_id) VALUES (?, ?)').run(id, otherId);
+          logEvent('updated', id, { detail: { fields: ['links'], linked_item_id: otherId } });
+        }
+        return sendJson(res, 200, detailView(row));
+      }
+      if (req.method === 'DELETE') {
+        const otherId = Number(url.searchParams.get('linked_item_id') || 0);
+        db.prepare(
+          'DELETE FROM item_links WHERE (item_id = ? AND linked_item_id = ?) OR (item_id = ? AND linked_item_id = ?)'
+        ).run(id, otherId, otherId, id);
+        logEvent('updated', id, { detail: { fields: ['links'], unlinked_item_id: otherId } });
+        return sendJson(res, 200, detailView(row));
+      }
+    }
+
     const itemMatch = /^\/api\/items\/(\d+)(\/restore)?$/.exec(pathname);
     if (itemMatch) {
       const id = Number(itemMatch[1]);
       const row = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
       if (!row) return sendJson(res, 404, { error: '没找到这件东西' });
+      if (req.method === 'GET') return sendJson(res, 200, detailView(row));
       if (itemMatch[2] === '/restore' && req.method === 'POST') {
         db.prepare("UPDATE items SET deleted_at = NULL, updated_at = datetime('now','localtime') WHERE id = ?").run(id);
         logEvent('restored', id);

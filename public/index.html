@@ -191,6 +191,47 @@
   .tag-row .count { margin-left: auto; color: #999; font-size: 14px; }
   .tag-del { background: #fff; border: none; border-radius: 12px; color: #bbb; font-size: 17px;
     cursor: pointer; font-family: inherit; padding: 14px 12px; box-shadow: 0 1px 4px rgba(0,0,0,.06); }
+  /* v0.2 详情页 */
+  .detail-title-row { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+  .detail-title-row h2 { margin: 0; }
+  .badge { font-size: 13px; padding: 4px 10px; border-radius: 999px; font-weight: 600; }
+  .badge-out { background: #fef3c7; color: #b45309; }
+  .badge-unlocated { background: #fee2e2; color: #dc2626; }
+  .detail-confirm { font-size: 13px; color: #888; margin: -10px 0 12px; }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 14px; }
+  .chip-row .tag-chip { cursor: default; }
+  .info-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
+  .info-item { background: #f6f7f9; border-radius: 10px; padding: 8px 10px;
+    display: flex; flex-direction: column; gap: 2px; }
+  .info-item span { font-size: 12px; color: #888; }
+  .info-item b { font-size: 15px; }
+  .note-box { background: #f6f7f9; border-radius: 12px; padding: 12px; font-size: 15px;
+    line-height: 1.5; margin-bottom: 4px; white-space: pre-wrap; color: #444; }
+  .link-section h3 { font-size: 16px; margin: 18px 0 8px; display: flex; align-items: center; gap: 8px; }
+  .link-item { display: flex; align-items: center; gap: 8px; background: #fff;
+    border: 1px solid #e8eaed; border-radius: 12px; padding: 8px; margin-bottom: 8px; }
+  .link-open { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0;
+    background: none; border: none; padding: 0; font-family: inherit; cursor: pointer; text-align: left; }
+  .link-thumb { width: 44px; height: 44px; border-radius: 10px; object-fit: cover; flex: 0 0 auto;
+    background: #eef1f5; display: flex; align-items: center; justify-content: center; font-size: 20px; }
+  .link-text, .pick-text2 { display: flex; flex-direction: column; min-width: 0; flex: 1; text-align: left; }
+  .link-name { font-size: 16px; font-weight: 600; }
+  .link-x { background: #fee2e2; border: none; color: #dc2626; border-radius: 8px;
+    padding: 8px 10px; cursor: pointer; font-family: inherit; flex: 0 0 auto; }
+  .detail-empty { color: #aaa; font-size: 14px; padding: 4px 4px 8px; }
+  /* v0.2 找到了流程 */
+  .card { position: relative; }
+  .card-badge { position: absolute; top: 8px; left: 8px; z-index: 2; background: rgba(0,0,0,.72);
+    color: #fff; font-size: 12px; padding: 4px 9px; border-radius: 999px; font-weight: 600; }
+  .card-badge.unloc { background: rgba(220,38,38,.88); }
+  .wide-btn { width: 100%; margin: 12px 0 10px; }
+  .choice-list { display: flex; flex-direction: column; gap: 10px; margin: 4px 0 14px; }
+  .choice { display: flex; flex-direction: column; gap: 4px; text-align: left; width: 100%;
+    padding: 16px; background: #f6f7f9; border: 2px solid transparent; border-radius: 14px;
+    font-family: inherit; cursor: pointer; }
+  .choice:active { border-color: #2563eb; background: #eff4ff; }
+  .choice b { font-size: 17px; color: #1a1a1a; }
+  .choice span { font-size: 14px; color: #777; line-height: 1.4; }
 </style>
 </head>
 <body>
