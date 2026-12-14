@@ -420,7 +420,88 @@ async function render() {
   await Promise.all([loadLocations(), loadTags()]);
   if (currentTab === 'locations') renderLocations();
   else if (currentTab === 'tags') renderTags();
+  else if (currentTab === 'stats') await renderStats();
   else await renderItems();
+}
+
+// ---------- 统计页 ----------
+const EVENT_LABEL = {
+  created: '记下了', moved: '换了位置', found: '找到了', taken_out: '拿出来了',
+  returned: '放回去了', updated: '改了信息', deleted: '移到回收站', restored: '恢复了',
+};
+
+function money(n) {
+  return Number(n || 0).toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+}
+
+function barsHtml(list) {
+  if (!list.length) return '<div class="detail-empty">还没有数据</div>';
+  const max = Math.max(1, ...list.map((x) => x.count));
+  return list.map((x) => `
+    <div class="bar-row">
+      <div class="bar-head"><span>${esc(x.name)}</span><span>${x.count} 件</span></div>
+      <div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, Math.round(x.count / max * 100))}%"></div></div>
+    </div>`).join('');
+}
+
+function eventText(e) {
+  const name = e.item_name || '（已删除的物品）';
+  const label = EVENT_LABEL[e.type] || e.type;
+  if (e.type === 'moved') return `${name}：${e.from_path || '未定位置'} → ${e.to_path || '未定位置'}`;
+  if (e.type === 'returned') return `${name}：放回 ${e.to_path || '原位'}`;
+  if (e.type === 'taken_out') return `${name}：从 ${e.from_path || '原位置'} 拿出`;
+  if (e.type === 'created') return `${name}：记在 ${e.to_path || '未定位置'}`;
+  return `${name}：${label}`;
+}
+
+async function renderStats() {
+  const [s, unused, events] = await Promise.all([
+    api('/api/stats'),
+    api('/api/stats/unused?days=180'),
+    api('/api/events?limit=20'),
+  ]);
+  main.innerHTML = `
+    <div class="stat-grid">
+      <div class="stat-tile"><div class="stat-num">${s.item_count}</div><div class="stat-label">物品</div></div>
+      <div class="stat-tile"><div class="stat-num">${s.location_count}</div><div class="stat-label">位置</div></div>
+      <div class="stat-tile"><div class="stat-num">${s.tag_count}</div><div class="stat-label">标签</div></div>
+      <div class="stat-tile"><div class="stat-num ${s.taken_out ? 'warn' : ''}">${s.taken_out}</div><div class="stat-label">已拿出</div></div>
+      <div class="stat-tile"><div class="stat-num ${s.unlocated ? 'warn' : ''}">${s.unlocated}</div><div class="stat-label">未定位置</div></div>
+      <div class="stat-tile"><div class="stat-num price">¥${money(s.priced_total)}</div><div class="stat-label">${s.priced_count} 件有价格</div></div>
+    </div>
+
+    <div class="section-title">按房间分布</div>
+    ${barsHtml(s.by_room)}
+
+    <div class="section-title">按标签分布</div>
+    ${barsHtml(s.by_tag)}
+
+    <div class="section-title">久未确认（${unused.days} 天以上，${unused.items.length} 件）</div>
+    ${unused.items.length ? unused.items.slice(0, 10).map((it) => `
+      <button class="unused-row" data-unused-item="${it.id}">
+        <span class="unused-main">
+          <span class="unused-name">${esc(it.name)}</span>
+          <span class="loc-sub">${esc(it.location_path)}</span>
+        </span>
+        <span class="unused-days">${it.days_since} 天没确认</span>
+      </button>`).join('') : '<div class="detail-empty">半年内都确认过，挺好</div>'}
+
+    <div class="section-title">最近动态</div>
+    ${events.length ? events.map((e) => `
+      <button class="event-row" ${e.item_id ? `data-event-item="${e.item_id}"` : ''}>
+        <span class="event-type">${esc(EVENT_LABEL[e.type] || e.type)}</span>
+        <span class="event-text">${esc(eventText(e))}</span>
+        <span class="event-time">${esc(e.created_at.slice(5, 16))}</span>
+      </button>`).join('') : '<div class="detail-empty">还没有动态</div>'}
+
+    <div class="section-title">回收站：${s.trash_count} 件</div>
+    <div class="footer-link"><a href="/api/export">导出备份（ZIP）</a></div>`;
+  main.querySelectorAll('[data-unused-item]').forEach((el) => el.addEventListener('click', () => {
+    openItemDetail(Number(el.dataset.unusedItem));
+  }));
+  main.querySelectorAll('[data-event-item]').forEach((el) => el.addEventListener('click', () => {
+    openItemDetail(Number(el.dataset.eventItem));
+  }));
 }
 
 // ---------- 标签页 ----------
@@ -456,7 +537,7 @@ function renderTags() {
 }
 
 function syncTabs() {
-  for (const t of ['items', 'locations', 'tags', 'trash']) {
+  for (const t of ['items', 'locations', 'tags', 'stats', 'trash']) {
     const el = $('#tab-' + t);
     if (el) el.classList.toggle('active', t === currentTab);
   }
@@ -477,6 +558,7 @@ $('#tab-items').addEventListener('click', () => {
 });
 $('#tab-locations').addEventListener('click', () => switchTab('locations'));
 $('#tab-tags').addEventListener('click', () => { filterTagId = null; switchTab('tags'); });
+$('#tab-stats').addEventListener('click', () => switchTab('stats'));
 $('#tab-trash').addEventListener('click', () => switchTab('trash'));
 
 let searchTimer;

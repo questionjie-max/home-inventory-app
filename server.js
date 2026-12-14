@@ -683,6 +683,85 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, detailView(db.prepare('SELECT * FROM items WHERE id = ?').get(id)));
     }
 
+    // ---------- 统计 / 久未确认 / 最近动态 ----------
+    if (pathname === '/api/stats' && req.method === 'GET') {
+      const totals = db.prepare(
+        `SELECT COUNT(*) AS item_count,
+                SUM(CASE WHEN status = 'taken_out' THEN 1 ELSE 0 END) AS taken_out,
+                SUM(CASE WHEN location_id IS NULL THEN 1 ELSE 0 END) AS unlocated,
+                SUM(CASE WHEN price IS NOT NULL THEN 1 ELSE 0 END) AS priced_count,
+                SUM(price) AS priced_total
+         FROM items WHERE deleted_at IS NULL`
+      ).get();
+      const trash_count = db.prepare('SELECT COUNT(*) AS c FROM items WHERE deleted_at IS NOT NULL').get().c;
+      const location_count = db.prepare('SELECT COUNT(*) AS c FROM locations WHERE deleted_at IS NULL').get().c;
+      const tag_count = db.prepare('SELECT COUNT(*) AS c FROM tags').get().c;
+
+      const counts = {};
+      for (const r of db.prepare(
+        'SELECT location_id, COUNT(*) AS c FROM items WHERE deleted_at IS NULL GROUP BY location_id'
+      ).all()) counts[r.location_id] = r.c;
+      const by_room = activeLocations().filter((l) => !l.parent_id).map((room) => ({
+        id: room.id,
+        name: room.name,
+        count: locationAndChildren(room.id).reduce((sum, lid) => sum + (counts[lid] || 0), 0),
+      })).sort((a, b) => b.count - a.count);
+
+      const by_tag = db.prepare(
+        `SELECT t.id, t.name, COUNT(i.id) AS count
+         FROM tags t
+         JOIN item_tags it ON it.tag_id = t.id
+         JOIN items i ON i.id = it.item_id AND i.deleted_at IS NULL
+         GROUP BY t.id ORDER BY count DESC, t.name`
+      ).all();
+
+      return sendJson(res, 200, {
+        item_count: totals.item_count || 0,
+        location_count,
+        tag_count,
+        taken_out: totals.taken_out || 0,
+        unlocated: totals.unlocated || 0,
+        trash_count,
+        priced_count: totals.priced_count || 0,
+        priced_total: totals.priced_total || 0,
+        by_room,
+        by_tag,
+      });
+    }
+
+    if (pathname === '/api/stats/unused' && req.method === 'GET') {
+      const days = Math.min(3650, Math.max(1, parseInt(url.searchParams.get('days') || '180', 10) || 180));
+      const rows = db.prepare(
+        `SELECT *, CAST(julianday('now','localtime') - julianday(COALESCE(last_confirmed_at, created_at)) AS INTEGER) AS days_since
+         FROM items
+         WHERE deleted_at IS NULL
+           AND COALESCE(last_confirmed_at, created_at) <= datetime('now','localtime', ?)
+         ORDER BY COALESCE(last_confirmed_at, created_at) ASC
+         LIMIT 100`
+      ).all(`-${days} days`);
+      return sendJson(res, 200, { days, items: rows.map((r) => ({ ...itemView(r), days_since: r.days_since })) });
+    }
+
+    if (pathname === '/api/events' && req.method === 'GET') {
+      const limit = Math.min(200, Math.max(1, parseInt(url.searchParams.get('limit') || '20', 10) || 20));
+      const rows = db.prepare(
+        `SELECT e.*, i.name AS item_name FROM events e LEFT JOIN items i ON i.id = e.item_id
+         ORDER BY e.id DESC LIMIT ?`
+      ).all(limit).map((e) => ({
+        id: e.id,
+        item_id: e.item_id,
+        item_name: e.item_name,
+        type: e.type,
+        from_location_id: e.from_location_id,
+        to_location_id: e.to_location_id,
+        from_path: e.from_location_id ? locationPath(e.from_location_id) : null,
+        to_path: e.to_location_id ? locationPath(e.to_location_id) : null,
+        detail: e.detail ? JSON.parse(e.detail) : null,
+        created_at: e.created_at,
+      }));
+      return sendJson(res, 200, rows);
+    }
+
     // ---------- 物品关联（双向链接；存单向，查询时两个方向都算） ----------
     const itemLinksMatch = /^\/api\/items\/(\d+)\/links$/.exec(pathname);
     if (itemLinksMatch) {

@@ -216,3 +216,38 @@ UI（Playwright）：三分支弹层 `/tmp/pw-found-choice.png`；拿出后详�
 - 放回去目前没有“暂缓/稍后提醒”入口，属于二期 agent 提醒范畴。
 
 ---
+
+## 第 6 块：统计页
+
+状态：**完成**
+
+### 改动
+
+- 后端
+  - `GET /api/stats`：物品数、位置数、标签数、已拿出、未定位置、回收站数、有价格件数与总价（仅统计有价格的，不假装是全部家当）；按房间（含子位置）与按标签分布。
+  - `GET /api/stats/unused?days=180`：按 `COALESCE(last_confirmed_at, created_at)` 升序，返回 `days_since`，上限 100 条。
+  - `GET /api/events?limit=20`：事件 + 物品名 + 新旧位置路径 + detail JSON。
+- 前端
+  - 新增「统计」页：6 个数字卡片、按房间/按标签条形图（纯 CSS，无图表库）、久未确认清单（点击进详情）、最近动态（点击进详情）、回收站件数。
+  - 顶部标签栏 5 个页签，横向可滚动。
+
+### 证据
+
+```
+GET /api/stats
+{ item_count:8, location_count:10, tag_count:3, taken_out:0, unlocated:1, trash_count:0,
+  priced_count:2, priced_total:7998,
+  by_room:[卧室2,客厅2,玄关1,阳台1,书房1],
+  by_tag:[手机2,数码1,音频1] }
+GET /api/stats/unused?days=180 → 电钻 712 天（测试库手工把 last_confirmed_at 改为 2025-01-01）
+GET /api/events?limit=5 → moved/returned/taken_out 等，带 from_path/to_path
+```
+
+UI（Playwright）：`/tmp/pw-stats.png`、`/tmp/pw-stats-bottom.png`；数字与 API 一致；点击久未确认「电钻」能打开详情。无 pageerror。
+
+### 未验证 / 已知
+
+- 统计为实时查询，未做缓存；家庭数据量级足够。
+- 久未确认清单只显示前 10 条（接口最多 100 条），完整清单留给二期 MCP 工具。
+
+---
