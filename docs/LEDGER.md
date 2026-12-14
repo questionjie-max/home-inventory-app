@@ -317,3 +317,46 @@ UI（Playwright 390×844）：
 - `screenshots/02-add.png` 展示的是展开后的「更多信息」区域，照片/名字在弹层更上方（同一弹层，滚动可见）。
 
 ---
+
+---
+
+## 第 9 块：体验评审修订 + Lucide 图标统一（2026-12-15）
+
+状态：**完成**
+
+### 改动
+
+- **图标**：新增 `public/icons.js`（Lucide v0.469.0，61 个图标路径 + `window.icon()` 内联 SVG）、`public/icons/LICENSE-lucide.txt`、`THIRD_PARTY_NOTICES.md`；新增 `public/icons/icon-180/192/512/maskable-512.png` 并替换 `public/icon.svg`（Lucide `package-search`）；`manifest.json` 更新；`server.js` 的 `seedDemo()` 占位图改为 Lucide 线条 SVG（5 个位置图 + 8 个物品图，无 emoji）；全站去掉 emoji/字符图标。
+- **导航**：6 页签改为 5 页签（找东西/位置/标签/统计/更多），图谱/回收站/导出备份收进「更多」；旧深链 `?tab=graph`、`?tab=trash` 保留；非列表页隐藏悬浮「记一件」。
+- **搜索/筛选**：单一 `activeFilter`；全局搜索清筛选；回收站内搜索；可移除筛选条；无结果空状态（记下「X」/清除搜索）；位置筛选含子位置；筛选/搜索同步 URL。
+- **弹层**：flex 壳（头/滚动体/底栏）；嵌套返回保留完整草稿；顶层脏关闭确认；请求中阻断关闭；忙碌态与防连点；详情首屏 CTA；找到/放回选项卡片化；编辑默认折叠、价格/名称内联校验；未定位置分支文案与推荐项。
+- **历史/URL**：顶层弹层与页签切换 `pushState`，`popstate` 处理；搜索 `replaceState`；`?tab=`/`?q=`/`#add` 深链；未知 tab 回退；返回「更多」优先历史回退。
+- **反馈/无障碍**：中文网络/5xx 错误；加载条/加载行/重试；`role=dialog` + `aria-modal` + `aria-labelledby` + 背景 `inert` + 焦点陷阱/Esc/焦点还原；全控件 ≥44px、输入 ≥16px、对比度 AA；图片懒加载。
+- **文档/截图**：README 更新功能、体验、图标许可；REPORT 追加本轮章节；截图重出 01–08，新增 09-more.png。
+
+### 评审会
+
+- Workflow `wf_7b60e359-3bc`：6 名评审（搜索筛选、导航 IA、详情/找到/删除、可访问性/视觉、录入弹层/URL、图标系统）产出 36 条发现（P0=0）；3 名裁决人给出 D1–D8 决策与暂缓清单。9/9 agent 成功、0 报错。
+
+### 证据
+
+```
+node --check server.js public/app.js public/icons.js   → 通过
+app.js 使用图标 31 个，LUCIDE_PATHS 61 个，缺失 0
+全仓 emoji 扫描（public/**、server.js、icon.svg、manifest.json）→ 0 命中
+e2e.py（Playwright 390×844，独立库）→ 54 PASS / 0 FAIL / 0 pageerror
+e2e2.py（含搜索筛选、CRUD、回收站、编辑关联、历史、触控尺寸、字号、溢出）→ 83 PASS / 0 FAIL / 0 pageerror
+e2e3.py（空库五页空状态、焦点陷阱/inert/Esc、空库建房间、断网/渲染失败重试、对比度核算）→ 37 PASS / 0 FAIL
+登录（APP_PASSWORD 测试服务）→ 错密码 toast「密码不对」；正确密码后 8 张卡片，无 pageerror
+截图：390×844 共 9 张；演示库 8 物品/10 位置/9 标签/0 回收站
+```
+
+### 未验证 / 已知
+
+- Docker 构建、ARM64 真机、Node 24 运行时未实测；真机 iOS Safari 的 `inert`/键盘/图谱双指手势未实测。
+- 旧演示库不会自动替换旧占位图文件；删库重新 `SEED_DEMO=1` 才会看到新线条占位图。
+- 图标实现用 `icons.js` 直接内联 `<path>`，未采用裁决建议的 `<use>` sprite（规避 iOS/WebView 兼容与大段 symbol；仍零依赖离线性）。
+- 嵌套弹层用 `onDismiss` 重开父层，不是 DOM 栈；浏览器返回键关闭整个弹层而非逐层退回。
+- 暂缓项见 REPORT 本轮章节（撤销 snackbar、图谱深度重写、分页/缩略图、流式 ZIP、深色模式等）。
+
+---

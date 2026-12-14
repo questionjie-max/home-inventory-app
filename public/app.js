@@ -3,28 +3,52 @@ const $ = (s) => document.querySelector(s);
 const main = $('#main');
 const sheetMask = $('#sheet-mask');
 const sheet = $('#sheet');
+const searchEl = $('#search');
 
 let locations = [];
 let allTags = [];
-let currentTab = 'items'; // items | locations | tags | trash（后续加 stats | graph）
-let filterLocationId = null;
-let filterTagId = null;
+let currentTab = 'items';
+let activeFilter = null; // { type:'location'|'tag', id, label }
+let graphCtl = null;
 
-function toast(msg) {
+// 弹层 / 历史 / 请求状态
+let sheetOpen = false;
+let sheetGuard = null;      // 返回需要确认时返回提示文案
+let sheetDismiss = null;    // 自定义关闭（回父层）；为空则真正关闭
+let sheetBusy = 0;
+let sheetHistory = false;
+let lastFocused = null;
+
+let renderSeq = 0;
+let searchTimer = null;
+
+const icon = window.icon;
+
+function toast(msg, isError = false) {
   const t = $('#toast');
   t.textContent = msg;
-  t.style.display = 'block';
+  t.classList.toggle('error', !!isError);
+  t.classList.add('show');
   clearTimeout(t._timer);
-  t._timer = setTimeout(() => (t.style.display = 'none'), 2200);
+  t._timer = setTimeout(() => t.classList.remove('show'), 2400);
+}
+function toastErr(err) {
+  const msg = err && err.message ? err.message : String(err || '出错了，再试一次');
+  toast(msg, true);
 }
 
 async function api(path, options = {}) {
-  const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
-    ...options,
-  });
+  let res;
+  try {
+    res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...options });
+  } catch {
+    throw new Error('连不上家里的 NAS，请检查 WiFi 后重试');
+  }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || '出错了，再试一次');
+  if (!res.ok) {
+    if (res.status >= 500) throw new Error(data.error || '服务器出错了，稍后再试');
+    throw new Error(data.error || '出错了，再试一次');
+  }
   return data;
 }
 
@@ -33,23 +57,23 @@ function esc(s) {
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-async function loadLocations() {
-  locations = await api('/api/locations');
+let busyCount = 0;
+function setBusy(on) {
+  busyCount += on ? 1 : -1;
+  if (busyCount < 0) busyCount = 0;
+  document.body.classList.toggle('busy', busyCount > 0);
 }
 
-async function loadTags() {
-  allTags = await api('/api/tags');
-}
+async function loadLocations() { locations = await api('/api/locations'); }
+async function loadTags() { allTags = await api('/api/tags'); }
+function locById(id) { return locations.find((l) => String(l.id) === String(id)); }
 
-function locById(id) {
-  return locations.find((l) => String(l.id) === String(id));
-}
-
-// 位置缩略图：有照片用照片，没有用图标占位
 function locThumb(loc, cls = 'loc-thumb') {
-  if (loc && loc.photo_url) return `<img class="${cls}" src="${loc.photo_url}" alt="">`;
-  const icon = loc ? (loc.parent_id ? '🗄️' : '🚪') : '📦';
-  return `<div class="${cls}">${icon}</div>`;
+  if (loc && loc.photo_url) {
+    return `<img class="${cls}" src="${loc.photo_url}" alt="" loading="lazy" decoding="async">`;
+  }
+  const name = !loc ? 'map-pin-off' : (loc.parent_id ? 'archive' : 'door-open');
+  return `<div class="${cls}">${icon(name, 24)}</div>`;
 }
 
 function locationOptions(selectedId) {
@@ -64,7 +88,6 @@ function locationOptions(selectedId) {
   return html;
 }
 
-// 照片压缩：最长边 1280，JPEG
 function compressPhoto(file) {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -83,42 +106,225 @@ function compressPhoto(file) {
   });
 }
 
-// ---------- 弹层 ----------
-function openSheet(html) {
-  sheet.innerHTML = html;
-  sheetMask.classList.add('open');
-  sheet.scrollTop = 0;
+function fmtConfirmed(item) {
+  if (!item.last_confirmed_at) return '还没确认过位置';
+  const raw = item.last_confirmed_at;
+  const t = new Date(raw.replace(' ', 'T'));
+  if (isNaN(t)) return `最后确认：${raw.slice(0, 16)}`;
+  const dayStart = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const days = Math.round((dayStart(new Date()) - dayStart(t)) / 86400000);
+  if (days <= 0) return '今天确认过位置';
+  if (days === 1) return '昨天确认过位置';
+  if (days < 30) return `${days} 天前确认过位置`;
+  if (days < 365) return `${Math.floor(days / 30)} 个月前确认过位置`;
+  return `${Math.floor(days / 365)} 年前确认过位置`;
 }
-function closeSheet() {
+
+function emptyHtml({ iconName = 'inbox', title, desc = '', actions = '' }) {
+  return `<div class="empty-wrap">
+    <div class="empty-icon" aria-hidden="true">${icon(iconName, 26)}</div>
+    <div class="empty-title">${title}</div>
+    ${desc ? `<div class="empty-desc">${desc}</div>` : ''}
+    ${actions ? `<div class="empty-actions">${actions}</div>` : ''}
+  </div>`;
+}
+
+/* ---------------- 弹层壳 ---------------- */
+function setBackgroundInert(on) {
+  for (const el of [document.querySelector('header'), main, $('#btn-add')]) {
+    if (!el) continue;
+    if (on) el.setAttribute('inert', ''); else el.removeAttribute('inert');
+  }
+}
+
+function pushSheetHistory() {
+  if (!history.pushState) return;
+  try {
+    history.pushState({ sheet: true, tab: currentTab }, '', location.href);
+    sheetHistory = true;
+  } catch { sheetHistory = false; }
+}
+
+function openSheet({ title, html, foot = '', guard = null, onDismiss = null, nested = false, dismissLabel = null, scrollTop = 0 }) {
+  if (!sheetOpen) {
+    lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    pushSheetHistory();
+    sheetOpen = true;
+    document.body.classList.add('sheet-open');
+    setBackgroundInert(true);
+  }
+  sheetGuard = guard;
+  sheetDismiss = onDismiss;
+  sheetBusy = 0;
+  sheet._pickToken = null;
+  const closeLabel = dismissLabel || (nested ? '返回' : '关闭');
+  const closeBtn = `<button type="button" class="sheet-x" id="sheet-x" aria-label="${esc(closeLabel)}">${icon(nested ? 'arrow-left' : 'x', 20)}</button>`;
+  sheet.innerHTML = `
+    <div class="sheet-head">
+      ${nested ? closeBtn : ''}
+      <h2 id="sheet-title">${title}</h2>
+      ${nested ? '' : closeBtn}
+    </div>
+    <div class="sheet-body" id="sheet-body">${html}</div>
+    ${foot ? `<div class="sheet-foot">${foot}</div>` : ''}`;
+  sheet.setAttribute('aria-labelledby', 'sheet-title');
+  sheet.setAttribute('aria-modal', 'true');
+  sheetMask.classList.add('open');
+  const body = $('#sheet-body');
+  if (body) body.scrollTop = scrollTop || 0;
+  $('#sheet-x').addEventListener('click', attemptSheetDismiss);
+  requestAnimationFrame(() => {
+    if (document.activeElement === $('#sheet-x')) return;
+    try { sheet.focus({ preventScroll: true }); } catch { sheet.focus(); }
+  });
+}
+
+function cleanupSheetDom() {
   sheetMask.classList.remove('open');
   sheet.innerHTML = '';
+  sheetOpen = false;
+  sheetGuard = null;
+  sheetDismiss = null;
+  sheetBusy = 0;
+  document.body.classList.remove('sheet-open');
+  setBackgroundInert(false);
+  sheet.removeAttribute('aria-labelledby');
+  const target = lastFocused;
+  lastFocused = null;
+  if (target && document.contains(target)) {
+    try { target.focus({ preventScroll: true }); } catch {}
+  }
 }
-sheetMask.addEventListener('click', (e) => { if (e.target === sheetMask) closeSheet(); });
 
-// 给一个弹层里的照片选择器绑定逻辑，返回读取/修改状态的函数
+function closeSheet({ fromPop = false } = {}) {
+  if (!sheetOpen) return;
+  cleanupSheetDom();
+  if (sheetHistory) {
+    sheetHistory = false;
+    if (!fromPop) { try { history.back(); } catch {} }
+  }
+}
+
+// 保存/删除成功后的程序化关闭：不调用 history.back()，避免与随后切页签竞态
+function closeSheetProgrammatic() {
+  if (!sheetOpen) return;
+  cleanupSheetDom();
+  if (sheetHistory) {
+    sheetHistory = false;
+    try { history.replaceState({ sheet: false, tab: currentTab }, '', urlFor(currentTab, searchEl.value.trim())); } catch {}
+  }
+}
+
+function attemptSheetDismiss() {
+  if (sheetBusy > 0) return;
+  if (sheetGuard) {
+    const msg = sheetGuard();
+    if (msg) {
+      const text = typeof msg === 'string' ? msg : '还有没保存的内容，确定放弃吗？';
+      if (!confirm(text)) return;
+    }
+  }
+  const dismiss = sheetDismiss;
+  if (dismiss) { dismiss(); return; }
+  closeSheet();
+}
+
+sheetMask.addEventListener('click', (e) => { if (e.target === sheetMask) attemptSheetDismiss(); });
+
+document.addEventListener('keydown', (e) => {
+  if (!sheetOpen) return;
+  if (e.key === 'Escape') { e.preventDefault(); attemptSheetDismiss(); return; }
+  if (e.key !== 'Tab') return;
+  const focusables = [...sheet.querySelectorAll(
+    'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])'
+  )].filter((el) => el.offsetParent !== null);
+  if (!focusables.length) { e.preventDefault(); sheet.focus(); return; }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (e.shiftKey && (document.activeElement === first || document.activeElement === sheet)) {
+    e.preventDefault(); last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault(); first.focus();
+  }
+});
+
+// 单个按钮/一组按钮的忙碌态封装；返回 fn 的结果
+async function withBusy(btn, busyText, fn) {
+  sheetBusy++;
+  let original = null;
+  const group = btn && btn.closest ? btn.closest('.choice-list, .pick-list, .row-btns, .sheet-foot') : null;
+  const targets = btn ? [btn] : group ? [...group.querySelectorAll('button')] : [];
+  for (const el of targets) {
+    if (original === null && el === btn) original = el.innerHTML;
+    el.disabled = true;
+    el.setAttribute('aria-busy', 'true');
+  }
+  if (btn && busyText) btn.textContent = busyText;
+  try {
+    return await fn();
+  } finally {
+    sheetBusy = Math.max(0, sheetBusy - 1);
+    for (const el of targets) {
+      if (!document.contains(el)) continue;
+      el.disabled = false;
+      el.removeAttribute('aria-busy');
+    }
+    if (btn && busyText && original !== null && document.contains(btn)) btn.innerHTML = original;
+  }
+}
+
+function setFieldError(input, msg) {
+  if (!input) { toast(msg, true); return; }
+  const field = input.closest('.field');
+  if (!field) { toast(msg, true); return; }
+  let err = field.querySelector('.field-error');
+  if (!err) {
+    err = document.createElement('div');
+    err.className = 'field-error';
+    err.setAttribute('role', 'alert');
+    field.appendChild(err);
+  }
+  err.textContent = msg;
+  input.setAttribute('aria-invalid', 'true');
+  input.focus();
+}
+function clearFormErrors(root) {
+  if (!root) return;
+  root.querySelectorAll('.field-error').forEach((el) => el.remove());
+  root.querySelectorAll('[aria-invalid]').forEach((el) => el.removeAttribute('aria-invalid'));
+}
+
+/* ---------------- 照片 / 标签 ---------------- */
 function bindPhotoPicker(initialDataUrl, existingUrl) {
   let dataUrl = initialDataUrl || null;
   let remove = false;
-  const pick = () => $('#photo-pick');
+  const pick = $('#photo-pick');
   const input = $('#photo-input');
+  const rm = $('#photo-remove');
+  const state = {
+    get dataUrl() { return dataUrl; },
+    get remove() { return remove; },
+  };
+  if (!pick || !input) return state;
   const render = () => {
     const preview = dataUrl || (!remove && existingUrl ? existingUrl : '');
-    pick().innerHTML = preview
-      ? `<img src="${preview}" alt="">`
-      : `<span class="cam">📷</span><span>拍张照 / 选张图（也可以不拍）</span>`;
-    const rm = $('#photo-remove');
-    if (rm) rm.style.display = preview ? '' : 'none';
+    pick.classList.toggle('has-photo', !!preview);
+    if (preview) {
+      pick.innerHTML = `<img class="pick-thumb" src="${preview}" alt="已选照片预览"><span class="cam-text"><b>已选这张照片</b><span>点这里换一张</span></span>`;
+    } else {
+      pick.innerHTML = `<span class="cam-circle">${icon('camera', 24)}</span><span class="cam-text"><b>拍张照 / 选张图</b><span>选填 · 不拍也能记</span></span>`;
+    }
+    if (rm) rm.hidden = !preview;
   };
-  pick().addEventListener('click', () => input.click());
+  pick.addEventListener('click', () => input.click());
   input.addEventListener('change', async () => {
     if (!input.files[0]) return;
     try {
       dataUrl = await compressPhoto(input.files[0]);
       remove = false;
       render();
-    } catch { toast('这张照片读不了，换一张试试'); }
+    } catch { toast('这张照片读不了，换一张试试', true); }
   });
-  const rm = $('#photo-remove');
   if (rm) rm.addEventListener('click', () => {
     dataUrl = null;
     remove = true;
@@ -126,283 +332,427 @@ function bindPhotoPicker(initialDataUrl, existingUrl) {
     render();
   });
   render();
-  return {
-    get dataUrl() { return dataUrl; },
-    get remove() { return remove; },
-  };
+  return state;
 }
 
-// 标签多选（含快速新建），返回当前选中的 id 数组
 function mountTagPicker(container, selectedIds, onChange) {
   const selected = new Set((selectedIds || []).map(String));
-  const draw = () => {
-    container.innerHTML = allTags.map((t) =>
-      `<button type="button" class="tag-chip ${selected.has(String(t.id)) ? 'on' : ''}" data-tag-id="${t.id}">#${esc(t.name)}</button>`
-    ).join('') + `
+  let creating = false;
+  const draw = (focusInput = false) => {
+    if (!container) return;
+    container.innerHTML = allTags.map((t) => {
+      const on = selected.has(String(t.id));
+      return `<button type="button" class="tag-chip ${on ? 'on' : ''}" data-tag-id="${t.id}" aria-pressed="${on}">#${esc(t.name)}</button>`;
+    }).join('') + `
       <div class="tag-new">
-        <input type="text" class="tag-new-input" placeholder="新建标签，如：手机" autocomplete="off">
-        <button type="button" class="tag-new-btn">＋</button>
+        <input type="text" class="tag-new-input" placeholder="新建标签，如：手机" autocomplete="off" maxlength="30" aria-label="新建标签">
+        <button type="button" class="tag-new-btn" aria-label="新建标签">${icon('plus', 18)}</button>
       </div>`;
+    if (focusInput) container.querySelector('.tag-new-input')?.focus();
   };
-  container.addEventListener('click', async (e) => {
-    const chip = e.target.closest('[data-tag-id]');
-    if (chip) {
-      const id = chip.dataset.tagId;
-      if (selected.has(id)) selected.delete(id); else selected.add(id);
-      draw();
+  const create = async () => {
+    if (creating) return;
+    const input = container.querySelector('.tag-new-input');
+    const name = input ? input.value.trim() : '';
+    if (!name) return;
+    creating = true;
+    const btn = container.querySelector('.tag-new-btn');
+    if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
+    try {
+      const tag = await api('/api/tags', { method: 'POST', body: JSON.stringify({ name }) });
+      await loadTags();
+      selected.add(String(tag.id));
+      draw(true);
       if (onChange) onChange();
-      return;
+    } catch (err) {
+      toastErr(err);
+      const b = container.querySelector('.tag-new-btn');
+      if (b) { b.disabled = false; b.removeAttribute('aria-busy'); }
     }
-    if (e.target.closest('.tag-new-btn')) {
-      const input = container.querySelector('.tag-new-input');
-      const name = input.value.trim();
-      if (!name) return;
-      try {
-        const tag = await api('/api/tags', { method: 'POST', body: JSON.stringify({ name }) });
-        await loadTags();
-        selected.add(String(tag.id));
-        draw();
+    creating = false;
+  };
+  if (container) {
+    container.addEventListener('click', (e) => {
+      const chip = e.target.closest('[data-tag-id]');
+      if (chip) {
+        const id = chip.dataset.tagId;
+        if (selected.has(id)) selected.delete(id); else selected.add(id);
+        const on = selected.has(id);
+        chip.classList.toggle('on', on);
+        chip.setAttribute('aria-pressed', String(on));
         if (onChange) onChange();
-      } catch (err) { toast(err.message); }
-    }
-  });
+        return;
+      }
+      if (e.target.closest('.tag-new-btn')) create();
+    });
+    container.addEventListener('keydown', (e) => {
+      if (e.target.classList && e.target.classList.contains('tag-new-input') && e.key === 'Enter') {
+        e.preventDefault();
+        create();
+      }
+    });
+  }
   draw();
   return { get: () => [...selected].map(Number) };
 }
 
-// ---------- 位置：新建 / 编辑 ----------
-function openLocationForm({ parentId = null, location = null, onDone, onCancel } = {}) {
+/* ---------------- 位置表单 / 选择器 ---------------- */
+function openLocationForm({ parentId = null, location = null, nested = false, onDone, onDismiss } = {}) {
   const isEdit = !!location;
   const parent = parentId ? locById(parentId) : null;
+  const isChild = !!(parent || (isEdit && location.parent_id));
   const title = isEdit ? '编辑位置' : parent ? `在「${esc(parent.name)}」里加一个位置` : '建一个房间';
-  openSheet(`
-    <h2>${title}</h2>
-    <div class="field">
-      <button class="photo-pick loc-photo-pick" id="photo-pick" type="button"></button>
-      <input type="file" id="photo-input" accept="image/*" capture="environment" hidden>
-      <button class="btn btn-ghost" id="photo-remove" type="button" style="margin-top:8px; padding:10px; font-size:15px; display:none;">去掉照片</button>
-    </div>
-    <div class="field">
-      <label>${parent || (isEdit && location.parent_id) ? '柜子 / 抽屉 / 箱子的名字' : '房间名字'}</label>
-      <input type="text" id="loc-name" value="${isEdit ? esc(location.name) : ''}" placeholder="${parent || (isEdit && location.parent_id) ? '比如：衣柜顶层箱' : '比如：卧室'}" autocomplete="off">
-    </div>
-    ${!isEdit && !parent ? `
-    <div class="field">
-      <label>里面具体放哪（可空着，以后再加）</label>
-      <input type="text" id="loc-child" placeholder="比如：书桌抽屉" autocomplete="off">
-    </div>` : ''}
-    <div class="field">
-      <label>备注（可空）</label>
-      <input type="text" id="loc-note" value="${isEdit ? esc(location.note || '') : ''}" placeholder="比如：靠窗那组柜子" autocomplete="off">
-    </div>
-    <div class="row-btns">
-      <button class="btn btn-ghost" id="loc-cancel">取消</button>
-      <button class="btn btn-primary" id="loc-save">保存</button>
-    </div>`);
-  $('#loc-name').focus();
+  openSheet({
+    title,
+    nested: !!nested,
+    onDismiss: onDismiss || null,
+    html: `
+      <div class="field">
+        <label for="photo-pick">照片（选填）</label>
+        <div class="photo-field">
+          <button class="photo-pick" id="photo-pick" type="button"></button>
+          <button class="photo-remove" id="photo-remove" type="button" hidden aria-label="去掉照片">${icon('x', 16)}去掉</button>
+        </div>
+        <input type="file" id="photo-input" accept="image/*" capture="environment" hidden>
+      </div>
+      <div class="field">
+        <label for="loc-name">${isChild ? '柜子 / 抽屉 / 箱子的名字' : '房间名字'}</label>
+        <input type="text" id="loc-name" value="${isEdit ? esc(location.name) : ''}" placeholder="${isChild ? '比如：衣柜顶层箱' : '比如：卧室'}" autocomplete="off" maxlength="40">
+      </div>
+      ${!isEdit && !parent ? `
+      <div class="field">
+        <label for="loc-child">里面具体放哪（选填）</label>
+        <input type="text" id="loc-child" placeholder="比如：书桌抽屉" autocomplete="off" maxlength="40">
+      </div>` : ''}
+      <div class="field">
+        <label for="loc-note">备注（选填）</label>
+        <input type="text" id="loc-note" value="${isEdit ? esc(location.note || '') : ''}" placeholder="比如：靠窗那组柜子" autocomplete="off" maxlength="200">
+      </div>`,
+    foot: `
+      <button class="btn btn-ghost" id="loc-cancel" type="button">取消</button>
+      <button class="btn btn-primary" id="loc-save" type="button">保存</button>`,
+  });
   const photo = bindPhotoPicker(null, isEdit ? location.photo_url : null);
-  $('#loc-cancel').addEventListener('click', () => (onCancel ? onCancel() : closeSheet()));
+  $('#loc-cancel').addEventListener('click', attemptSheetDismiss);
   $('#loc-save').addEventListener('click', async (e) => {
-    const name = $('#loc-name').value.trim();
-    if (!name) return toast('先起个名字');
-    e.target.disabled = true;
-    try {
-      const payload = { name, note: $('#loc-note').value.trim() };
-      if (photo.dataUrl) payload.photo_data_url = photo.dataUrl;
-      if (photo.remove) payload.remove_photo = true;
-      let finalId;
-      if (isEdit) {
-        await api(`/api/locations/${location.id}`, { method: 'PATCH', body: JSON.stringify(payload) });
-        finalId = location.id;
-      } else {
-        const created = await api('/api/locations', {
-          method: 'POST',
-          body: JSON.stringify({ ...payload, parent_id: parentId }),
-        });
-        finalId = created.id;
-        const childInput = $('#loc-child');
-        if (childInput && childInput.value.trim()) {
-          const child = await api('/api/locations', {
+    const form = $('#sheet-body');
+    clearFormErrors(form);
+    const nameInput = $('#loc-name');
+    const name = nameInput.value.trim();
+    if (!name) { setFieldError(nameInput, '先给位置起个名字'); return; }
+    await withBusy(e.currentTarget, '保存中…', async () => {
+      try {
+        const payload = { name, note: $('#loc-note').value.trim() };
+        if (photo.dataUrl) payload.photo_data_url = photo.dataUrl;
+        if (photo.remove) payload.remove_photo = true;
+        let finalId;
+        if (isEdit) {
+          await api(`/api/locations/${location.id}`, { method: 'PATCH', body: JSON.stringify(payload) });
+          finalId = location.id;
+        } else {
+          const created = await api('/api/locations', {
             method: 'POST',
-            body: JSON.stringify({ name: childInput.value.trim(), parent_id: created.id }),
+            body: JSON.stringify({ ...payload, parent_id: parentId }),
           });
-          finalId = child.id;
+          finalId = created.id;
+          const childInput = $('#loc-child');
+          if (childInput && childInput.value.trim()) {
+            const child = await api('/api/locations', {
+              method: 'POST',
+              body: JSON.stringify({ name: childInput.value.trim(), parent_id: created.id }),
+            });
+            finalId = child.id;
+          }
         }
+        await loadLocations();
+        toast('位置存好了');
+        if (onDone) await onDone(finalId);
+        else { closeSheetProgrammatic(); render().catch(toastErr); }
+      } catch (err) {
+        toastErr(err);
       }
-      await loadLocations();
-      toast('位置存好了');
-      if (onDone) onDone(finalId);
-      else { closeSheet(); render(); }
-    } catch (err) {
-      e.target.disabled = false;
-      toast(err.message);
-    }
+    });
   });
 }
 
-// ---------- 位置选择器（带缩略图） ----------
-function openLocationPicker({ currentId, onPick, onCancel }) {
-  const goBack = () => (onCancel ? onCancel() : closeSheet());
+function openLocationPicker({ currentId, mode = 'pick', allowEmpty = true, onPick, onDismiss } = {}) {
   const rooms = locations.filter((l) => !l.parent_id);
   const childrenOf = (room) => locations.filter((l) => l.parent_id === room.id);
-  openSheet(`
-    <h2>放在哪</h2>
-    <div class="pick-list">
-      <button class="pick-item" data-pick="">
-        <div class="loc-thumb">📦</div>
-        <span>（先不定位置）</span>
-        ${String(currentId || '') === '' ? '<span class="tick">✓</span>' : ''}
-      </button>
-      ${rooms.map((room) => `
-        <button class="pick-item" data-pick="${room.id}">
-          ${locThumb(room)}
-          <span>${esc(room.name)}</span>
-          ${String(currentId) === String(room.id) ? '<span class="tick">✓</span>' : ''}
-        </button>
-        ${childrenOf(room).map((child) => `
-          <button class="pick-item child" data-pick="${child.id}">
-            ${locThumb(child)}
-            <span>${esc(child.name)}</span>
-            ${String(currentId) === String(child.id) ? '<span class="tick">✓</span>' : ''}
-          </button>`).join('')}
-        <div class="pick-sub">
-          <button class="btn btn-ghost" data-add-child="${room.id}" type="button">＋ 在「${esc(room.name)}」里加柜子/箱子</button>
-        </div>`).join('')}
-    </div>
-    <div class="row-btns">
-      <button class="btn btn-ghost" id="pick-cancel">返回</button>
-      <button class="btn btn-primary" id="pick-new-room">＋ 新房间</button>
-    </div>`);
-  $('#pick-cancel').addEventListener('click', goBack);
+  const title = mode === 'move' ? '挪到哪了？' : mode === 'return' ? '放回哪里？' : '选择位置';
+  const tick = (id) => String(currentId == null ? '' : currentId) === String(id)
+    ? `<span class="tick">${icon('check', 18)}</span>` : '';
+  const body = rooms.length
+    ? `<div class="pick-list">
+        ${rooms.map((room) => `
+          <button class="pick-item" type="button" data-pick="${room.id}">
+            ${locThumb(room)}
+            <span class="pick-text2"><span>${esc(room.name)}</span></span>
+            ${tick(room.id)}
+          </button>
+          ${childrenOf(room).map((child) => `
+            <button class="pick-item child" type="button" data-pick="${child.id}">
+              ${locThumb(child)}
+              <span class="pick-text2"><span>${esc(child.name)}</span></span>
+              ${tick(child.id)}
+            </button>`).join('')}
+          <div class="pick-sub">
+            <button class="btn btn-ghost" data-add-child="${room.id}" type="button">${icon('plus', 16)}在「${esc(room.name)}」里加柜子/箱子</button>
+          </div>`).join('')}
+        ${allowEmpty ? `
+        <button class="pick-item pick-empty" type="button" data-pick="">
+          <span class="pick-ic">${icon('map-pin-off', 20)}</span>
+          <span class="pick-text2"><span>暂不指定位置</span></span>
+        </button>` : ''}
+      </div>`
+    : emptyHtml({
+        iconName: 'door-open',
+        title: '还没有位置',
+        desc: '先建一个房间，比如「卧室」「阳台」，以后东西就能按房间找了。',
+      }) + (allowEmpty ? `
+      <button class="pick-item pick-empty" type="button" data-pick="">
+        <span class="pick-ic">${icon('map-pin-off', 20)}</span>
+        <span class="pick-text2"><span>暂不指定位置</span></span>
+      </button>` : '');
+  openSheet({
+    title,
+    nested: true,
+    dismissLabel: '返回上一步',
+    onDismiss: onDismiss || null,
+    html: body,
+    foot: `
+      <button class="btn btn-ghost" id="pick-cancel" type="button">取消</button>
+      <button class="btn btn-outline" id="pick-new-room" type="button">${icon('plus', 16)}新房间</button>`,
+  });
+  $('#pick-cancel').addEventListener('click', attemptSheetDismiss);
   $('#pick-new-room').addEventListener('click', () => {
     openLocationForm({
       parentId: null,
+      nested: true,
       onDone: (id) => onPick(id),
-      onCancel: () => openLocationPicker({ currentId, onPick, onCancel }),
+      onDismiss: () => openLocationPicker({ currentId, mode, allowEmpty, onPick, onDismiss }),
     });
   });
-  sheet.querySelectorAll('[data-pick]').forEach((el) => el.addEventListener('click', () => {
-    onPick(el.dataset.pick ? Number(el.dataset.pick) : null);
+  sheet.querySelectorAll('[data-pick]').forEach((el) => el.addEventListener('click', async () => {
+    if (sheetBusy > 0) return;
+    const value = el.dataset.pick ? Number(el.dataset.pick) : null;
+    const token = Symbol('pick');
+    sheet._pickToken = token;
+    sheet.querySelectorAll('[data-pick]').forEach((b) => { b.disabled = true; });
+    try {
+      await onPick(value);
+    } catch (err) {
+      toastErr(err);
+    } finally {
+      if (sheet._pickToken === token) {
+        sheet.querySelectorAll('[data-pick]').forEach((b) => { b.disabled = false; });
+      }
+    }
   }));
   sheet.querySelectorAll('[data-add-child]').forEach((el) => el.addEventListener('click', () => {
     openLocationForm({
       parentId: Number(el.dataset.addChild),
+      nested: true,
       onDone: (id) => onPick(id),
-      onCancel: () => openLocationPicker({ currentId, onPick, onCancel }),
+      onDismiss: () => openLocationPicker({ currentId, mode, allowEmpty, onPick, onDismiss }),
     });
   }));
 }
 
-// ---------- 物品列表 ----------
-async function renderItems() {
-  const q = $('#search').value.trim();
+/* ---------------- 物品列表 ---------------- */
+function scopeChipsHtml(q) {
+  let chips = '';
+  if (q) {
+    chips += `<span class="scope-chip">搜索：<b>${esc(q)}</b><button type="button" class="scope-x" data-clear-q aria-label="清空搜索：${esc(q)}">${icon('x', 14)}</button></span>`;
+  } else if (activeFilter) {
+    const label = activeFilter.type === 'tag' ? `#${activeFilter.label}` : activeFilter.label;
+    const kind = activeFilter.type === 'location' ? '位置' : '标签';
+    chips += `<span class="scope-chip">${kind}：<b>${esc(label)}</b><button type="button" class="scope-x" data-clear-filter aria-label="移除筛选：${esc(activeFilter.label)}">${icon('x', 14)}</button></span>`;
+  }
+  return chips ? `<div class="scope-row">${chips}</div>` : '';
+}
+
+function clearSearch() {
+  searchEl.value = '';
+  updateUrl();
+  renderItems().catch(toastErr);
+}
+function clearFilter() {
+  activeFilter = null;
+  updateUrl();
+  renderItems().catch(toastErr);
+}
+function clearAllScope() {
+  searchEl.value = '';
+  activeFilter = null;
+  updateUrl();
+  renderItems().catch(toastErr);
+}
+
+async function renderItems(token = ++renderSeq) {
+  searchEl.placeholder = currentTab === 'trash' ? '在回收站里搜…' : '搜一下：电钻、钥匙、护照…';
+  const q = searchEl.value.trim();
+  if (currentTab === 'trash' && activeFilter) activeFilter = null;
+  if (q && currentTab === 'items') activeFilter = null;
   const params = new URLSearchParams();
   if (q) params.set('q', q);
-  if (filterLocationId) params.set('location_id', filterLocationId);
-  if (filterTagId) params.set('tag', filterTagId);
+  if (currentTab !== 'trash' && !q && activeFilter) {
+    if (activeFilter.type === 'location') params.set('location_id', activeFilter.id);
+    else params.set('tag', activeFilter.id);
+  }
   if (currentTab === 'trash') params.set('trash', '1');
   const items = await api('/api/items?' + params.toString());
+  if (token !== renderSeq) return;
 
+  const isTrash = currentTab === 'trash';
+  const filter = q ? null : activeFilter;
   let title;
-  if (currentTab === 'trash') title = '回收站（点开可恢复）';
+  if (isTrash) title = q ? `回收站里搜到 ${items.length} 件` : '回收站 · 点开可恢复';
   else if (q) title = `搜到 ${items.length} 件`;
-  else if (filterLocationId) {
-    const loc = locById(filterLocationId);
-    title = `${loc ? loc.path : ''} 里有 ${items.length} 件`;
-  } else if (filterTagId) {
-    const tag = allTags.find((t) => String(t.id) === String(filterTagId));
-    title = `#${tag ? tag.name : ''} 里有 ${items.length} 件`;
-  } else title = items.length ? '最近记的' : '';
+  else if (filter) {
+    title = filter.type === 'location'
+      ? `${esc(filter.label)} 里有 ${items.length} 件`
+      : `#${esc(filter.label)} 里有 ${items.length} 件`;
+  } else title = `共 ${items.length} 件`;
+
+  const backRow = isTrash
+    ? `<button class="back-row" id="back-more" type="button">${icon('arrow-left', 18)}更多</button>`
+    : '';
+  const hasScope = Boolean(q || (!isTrash && filter));
+  const head = `${backRow}
+    <div class="list-head">
+      <div class="section-title">${title}${hasScope ? ` <button class="link-btn" id="clear-scope" type="button">看全部</button>` : ''}</div>
+      ${hasScope ? scopeChipsHtml(q) : ''}
+    </div>`;
 
   if (!items.length) {
-    main.innerHTML = `<div class="empty">${
-      currentTab === 'trash'
-        ? '回收站是空的'
-        : q
-          ? `没搜到「${esc(q)}」<br>是不是还没记过？点下面「＋记一件」`
-          : '还没有记录<br>点下面「＋记一件」，把第一件容易忘的东西记下来'
-    }</div>` + footerHtml();
-    bindFooter();
+    let empty;
+    if (isTrash && !q) {
+      empty = emptyHtml({ iconName: 'inbox', title: '回收站是空的', desc: '删掉的东西会先放在这里，可以恢复。' });
+    } else if (isTrash && q) {
+      empty = emptyHtml({
+        iconName: 'search-x',
+        title: `回收站里没有匹配「${esc(q)}」的`,
+        desc: '换个词试试，或者清除搜索。',
+        actions: `<button class="btn btn-ghost" id="empty-clear-q" type="button">清除搜索</button>`,
+      });
+    } else if (q) {
+      const short = q.length > 12 ? q.slice(0, 12) + '…' : q;
+      empty = emptyHtml({
+        iconName: 'search-x',
+        title: `没搜到「${esc(q)}」`,
+        desc: '换个词试试，或者清除搜索、换个位置或标签筛选。',
+        actions: `<button class="btn btn-primary" id="empty-record" type="button">${icon('plus', 18)}记下「${esc(short)}」</button>
+                  <button class="btn btn-ghost" id="empty-clear-q" type="button">清除搜索</button>`,
+      });
+    } else if (filter) {
+      empty = emptyHtml({
+        iconName: filter.type === 'location' ? 'map-pin' : 'tags',
+        title: `${filter.type === 'location' ? esc(filter.label) : '#' + esc(filter.label)} 里还没有东西`,
+        desc: '换个位置看看，或者先记一件放进来。',
+        actions: `<button class="btn btn-ghost" id="empty-clear-filter" type="button">看全部</button>`,
+      });
+    } else {
+      empty = emptyHtml({
+        iconName: 'package',
+        title: '还没有记录',
+        desc: '把家里东西的位置记下来，下次一搜就知道在哪。',
+        actions: `<button class="btn btn-primary" id="empty-add" type="button">${icon('plus', 18)}记一件</button>`,
+      });
+    }
+    main.innerHTML = head + empty;
+    bindListEvents(items);
     return;
   }
-  main.innerHTML =
-    `<div class="section-title">${esc(title)}${filterLocationId || filterTagId ? ` <button class="link-btn" id="clear-filters">看全部</button>` : ''}</div><div class="grid">` +
+
+  main.innerHTML = head + '<div class="grid">' +
     items.map((it) => `
-      <button class="card" data-item="${it.id}">
+      <button class="card" type="button" data-item="${it.id}">
         ${it.status === 'taken_out' ? '<span class="card-badge">已拿出</span>' : (!it.location_id ? '<span class="card-badge unloc">未定位置</span>' : '')}
-        ${it.photo_url ? `<img src="${it.photo_url}" alt="">` : '<div class="no-photo">📦</div>'}
+        ${it.photo_url
+          ? `<img src="${it.photo_url}" alt="" loading="lazy" decoding="async">`
+          : `<div class="no-photo" aria-hidden="true">${icon('package', 44)}</div>`}
         <div class="body">
           <div class="name">${esc(it.name)}</div>
-          <div class="loc">📍 ${esc(it.location_path)}</div>
+          <div class="loc" title="${esc(it.location_path)}">${icon(it.location_id ? 'map-pin' : 'map-pin-off', 14)}<span>${esc(it.location_path)}</span></div>
           ${it.tags && it.tags.length ? `<div class="mini-tags">${it.tags.map((t) => `<span>#${esc(t.name)}</span>`).join('')}</div>` : ''}
         </div>
       </button>`).join('') +
-    '</div>' + footerHtml();
-  main.querySelectorAll('[data-item]').forEach((el) =>
-    el.addEventListener('click', () => openItemDetail(Number(el.dataset.item))));
-  const clearBtn = $('#clear-filters');
-  if (clearBtn) clearBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    filterLocationId = null;
-    filterTagId = null;
-    renderItems();
-  });
-  bindFooter();
+    '</div>';
+  bindListEvents(items);
 }
 
-function footerHtml() {
-  return `<div class="footer-link">
-    <a href="/api/export">导出备份（ZIP）</a>
-  </div>`;
+function bindListEvents(items) {
+  const tokens = main.querySelectorAll('[data-item]');
+  tokens.forEach((el) => el.addEventListener('click', () => {
+    const item = items.find((i) => String(i.id) === el.dataset.item);
+    openItemDetail(Number(el.dataset.item), { back: null });
+  }));
+  const on = (sel, ev, fn) => { const el = main.querySelector(sel); if (el) el.addEventListener(ev, fn); };
+  on('#back-more', 'click', backToMore);
+  on('#clear-scope', 'click', clearAllScope);
+  on('#empty-clear-q', 'click', clearSearch);
+  main.querySelectorAll('[data-clear-q]').forEach((el) => el.addEventListener('click', clearSearch));
+  const onClearFilter = () => { activeFilter = null; updateUrl(); renderItems().catch(toastErr); };
+  on('#empty-clear-filter', 'click', onClearFilter);
+  main.querySelectorAll('[data-clear-filter]').forEach((el) => el.addEventListener('click', onClearFilter));
+  on('#empty-add', 'click', () => openAdd());
+  on('#empty-record', 'click', () => openAdd({ name: searchEl.value.trim() }));
 }
-function bindFooter() { /* 导出是普通链接，无需绑定 */ }
 
-// ---------- 位置页 ----------
+/* ---------------- 位置页 ---------------- */
 function renderLocations() {
   const rooms = locations.filter((l) => !l.parent_id);
   if (!rooms.length) {
-    main.innerHTML = `<div class="empty">还没有位置<br>先建一个房间，比如「卧室」「阳台」</div>
-      <button class="add-loc-btn" id="add-room">＋ 建一个房间</button>`;
-  } else {
-    main.innerHTML =
-      '<div class="section-title">点一个位置，看里面有什么</div>' +
-      rooms.map((room) => {
-        const children = locations.filter((l) => l.parent_id === room.id);
-        return `
-        <div class="loc-card">
-          <div class="loc-head">
-            <button class="loc-main" data-loc="${room.id}">
-              ${locThumb(room)}
-              <span class="loc-text">
-                <span class="loc-name">${esc(room.name)}</span>
-                <span class="loc-sub">${room.item_count} 件${room.note ? ' · ' + esc(room.note) : ''}</span>
-              </span>
-            </button>
-            <button class="icon-btn" data-edit-loc="${room.id}" title="编辑位置">✏️</button>
-          </div>
-          ${children.map((child) => `
-          <div class="loc-child">
-            <button class="loc-main" data-loc="${child.id}">
-              ${locThumb(child)}
-              <span class="loc-text">
-                <span class="loc-name">${esc(child.name)}</span>
-                <span class="loc-sub">${child.item_count} 件${child.note ? ' · ' + esc(child.note) : ''}</span>
-              </span>
-            </button>
-            <button class="icon-btn" data-edit-loc="${child.id}" title="编辑位置">✏️</button>
-          </div>`).join('')}
-          <div class="loc-foot">
-            <button class="loc-add-child" data-add-child="${room.id}">＋ 加柜子 / 抽屉 / 箱子</button>
-          </div>
-        </div>`;
-      }).join('') +
-      '<button class="add-loc-btn" id="add-room">＋ 建一个房间</button>';
+    main.innerHTML = emptyHtml({
+      iconName: 'door-open',
+      title: '还没有位置',
+      desc: '先建一个房间，比如「卧室」「阳台」，以后东西就能按房间找了。',
+      actions: `<button class="btn btn-primary" id="empty-add-room" type="button">${icon('plus', 18)}建一个房间</button>`,
+    });
+    $('#empty-add-room').addEventListener('click', () => openLocationForm({ parentId: null }));
+    return;
   }
-  main.querySelectorAll('[data-loc]').forEach((el) =>
-    el.addEventListener('click', () => {
-      filterLocationId = Number(el.dataset.loc);
-      switchTab('items');
-    }));
+  main.innerHTML =
+    `<div class="section-title">${icon('map-pin', 16)}点一个位置，看里面有什么</div>` +
+    rooms.map((room) => {
+      const children = locations.filter((l) => l.parent_id === room.id);
+      const editBtn = (loc) => `<button class="icon-btn" type="button" data-edit-loc="${loc.id}" title="编辑位置「${esc(loc.name)}」" aria-label="编辑位置「${esc(loc.name)}」">${icon('pencil', 18)}</button>`;
+      return `
+      <div class="loc-card">
+        <div class="loc-head">
+          <button class="loc-main" type="button" data-loc="${room.id}">
+            ${locThumb(room)}
+            <span class="loc-text">
+              <span class="loc-name">${esc(room.name)}</span>
+              <span class="loc-sub">${room.item_count} 件${room.note ? ' · ' + esc(room.note) : ''}</span>
+            </span>
+          </button>
+          ${editBtn(room)}
+        </div>
+        ${children.map((child) => `
+        <div class="loc-child">
+          <button class="loc-main" type="button" data-loc="${child.id}">
+            ${locThumb(child)}
+            <span class="loc-text">
+              <span class="loc-name">${esc(child.name)}</span>
+              <span class="loc-sub">${child.item_count} 件${child.note ? ' · ' + esc(child.note) : ''}</span>
+            </span>
+          </button>
+          ${editBtn(child)}
+        </div>`).join('')}
+        <div class="loc-foot">
+          <button class="loc-add-child" type="button" data-add-child="${room.id}">${icon('plus', 16)}加柜子 / 抽屉 / 箱子</button>
+        </div>
+      </div>`;
+    }).join('') +
+    `<button class="add-loc-btn" id="add-room" type="button">${icon('plus', 18)}建一个房间</button>`;
+  main.querySelectorAll('[data-loc]').forEach((el) => el.addEventListener('click', () => {
+    const loc = locById(el.dataset.loc);
+    if (!loc) return;
+    searchEl.value = '';
+    activeFilter = { type: 'location', id: Number(loc.id), label: loc.path || loc.name };
+    switchTab('items');
+  }));
   main.querySelectorAll('[data-edit-loc]').forEach((el) => el.addEventListener('click', (e) => {
     e.stopPropagation();
     const loc = locById(el.dataset.editLoc);
@@ -416,74 +766,146 @@ function renderLocations() {
   if (addBtn) addBtn.addEventListener('click', () => openLocationForm({ parentId: null }));
 }
 
-let graphCtl = null;
+/* ---------------- 更多页 ---------------- */
+async function renderMore(token = ++renderSeq) {
+  let trashCount = null;
+  try { const s = await api('/api/stats'); trashCount = s.trash_count; } catch {}
+  if (token !== renderSeq) return;
+  main.innerHTML = `
+    <div class="section-title">更多</div>
+    <div class="more-list">
+      <button class="more-row" type="button" id="more-graph">
+        <span class="more-ic">${icon('network', 22)}</span>
+        <span class="more-text"><b>关系图</b><span>看物品和位置怎么连在一起</span></span>
+        <span class="more-chev">${icon('chevron-right', 18)}</span>
+      </button>
+      <button class="more-row" type="button" id="more-trash">
+        <span class="more-ic">${icon('trash-2', 22)}</span>
+        <span class="more-text"><b>回收站</b><span>删掉的东西可恢复${trashCount != null ? ` · ${trashCount} 件` : ''}</span></span>
+        <span class="more-chev">${icon('chevron-right', 18)}</span>
+      </button>
+      <a class="more-row" href="/api/export">
+        <span class="more-ic">${icon('download', 22)}</span>
+        <span class="more-text"><b>导出备份（ZIP）</b><span>下载数据库与全部照片</span></span>
+        <span class="more-chev">${icon('chevron-right', 18)}</span>
+      </a>
+    </div>`;
+  $('#more-graph').addEventListener('click', () => switchTab('graph'));
+  $('#more-trash').addEventListener('click', () => switchTab('trash'));
+}
 
+/* ---------------- 图谱页 ---------------- */
 function stopGraph() {
   if (graphCtl) { graphCtl.destroy(); graphCtl = null; }
+  window.__graph = null;
 }
 
-async function render() {
-  await Promise.all([loadLocations(), loadTags()]);
-  if (currentTab !== 'graph') stopGraph();
-  if (currentTab === 'locations') renderLocations();
-  else if (currentTab === 'tags') renderTags();
-  else if (currentTab === 'stats') await renderStats();
-  else if (currentTab === 'graph') await renderGraphPage();
-  else await renderItems();
-}
-
-// ---------- 图谱页 ----------
-async function renderGraphPage(showAll = false) {
-  stopGraph();
-  main.innerHTML = `
-    <div class="graph-wrap">
-      <canvas id="graph-canvas"></canvas>
-      <div class="graph-tools">
-        <button id="graph-zoom-in" title="放大">＋</button>
-        <button id="graph-zoom-out" title="缩小">－</button>
-        <button id="graph-reset" title="重置视图">⟲</button>
-      </div>
-      <div class="graph-legend">
-        <span><i class="dot item"></i>物品</span>
-        <span><i class="dot room"></i>位置</span>
-        <span><i class="dot tag"></i>标签</span>
-      </div>
-      <div class="graph-note" id="graph-note">加载中…</div>
-    </div>`;
-  const data = await api('/api/graph' + (showAll ? '?full=1' : ''));
-  const canvas = $('#graph-canvas');
-  graphCtl = window.drawGraph(canvas, data, {
-    onNodeClick(node) {
-      if (node.kind === 'item') openItemDetail(node.item_id);
-      else if (node.kind === 'tag') {
-        filterTagId = node.tag_id;
-        filterLocationId = null;
-        switchTab('items');
-      } else {
-        filterLocationId = node.location_id;
-        filterTagId = null;
-        switchTab('items');
-      }
-    },
-  });
-  $('#graph-zoom-in').addEventListener('click', () => graphCtl && graphCtl.zoomIn());
-  $('#graph-zoom-out').addEventListener('click', () => graphCtl && graphCtl.zoomOut());
-  $('#graph-reset').addEventListener('click', () => graphCtl && graphCtl.reset());
-  window.__graph = graphCtl;
-  const note = $('#graph-note');
-  if (data.truncated) {
-    note.innerHTML = `共 ${data.total_items} 件，只显示有关联的 ${data.shown_items} 件
-      <button class="link-btn" id="graph-show-all">显示全部</button>`;
-    $('#graph-show-all').addEventListener('click', () => renderGraphPage(true));
+function handleGraphNode(node) {
+  if (!node) return;
+  if (node.kind === 'item') openItemDetail(node.item_id);
+  else if (node.kind === 'tag') {
+    searchEl.value = '';
+    activeFilter = { type: 'tag', id: node.tag_id, label: node.label };
+    switchTab('items');
   } else {
-    note.innerHTML = `${data.total_items} 件物品 · 点节点查看，拖动整理`;
+    searchEl.value = '';
+    const loc = locById(node.location_id);
+    activeFilter = { type: 'location', id: node.location_id, label: (loc && loc.path) || node.label };
+    switchTab('items');
   }
 }
 
-// ---------- 统计页 ----------
+async function renderGraphPage(showAll = false, token = ++renderSeq) {
+  stopGraph();
+  setBusy(true);
+  main.setAttribute('aria-busy', 'true');
+  try {
+    let data;
+    try {
+      data = await api('/api/graph' + (showAll ? '?full=1' : ''));
+    } catch (e) {
+      if (token !== renderSeq) return;
+      main.innerHTML = `<button class="back-row" id="back-more" type="button">${icon('arrow-left', 18)}更多</button>` +
+        emptyHtml({
+          iconName: 'triangle-alert',
+          title: '关系图没加载出来',
+          desc: esc(e.message),
+          actions: `<button class="btn btn-primary" id="graph-retry" type="button">重试</button>`,
+        });
+      $('#back-more').addEventListener('click', backToMore);
+      $('#graph-retry').addEventListener('click', () => renderGraphPage(showAll));
+      return;
+    }
+    if (token !== renderSeq) return;
+
+    if (!data.nodes.length) {
+      main.innerHTML = `<button class="back-row" id="back-more" type="button">${icon('arrow-left', 18)}更多</button>` +
+        emptyHtml({
+          iconName: 'network',
+          title: '还没有可展示的关系',
+          desc: '先记一件物品并选个位置，关系图会慢慢长出来。',
+          actions: `<button class="btn btn-primary" id="graph-add" type="button">${icon('plus', 18)}记一件</button>`,
+        });
+      $('#back-more').addEventListener('click', backToMore);
+      $('#graph-add').addEventListener('click', () => openAdd());
+      return;
+    }
+
+    const itemCount = data.nodes.filter((n) => n.kind === 'item').length;
+    const roomCount = data.nodes.filter((n) => n.kind === 'room').length;
+    const subCount = data.nodes.filter((n) => n.kind === 'sublocation').length;
+    const tagCount = data.nodes.filter((n) => n.kind === 'tag').length;
+    const hasOut = data.nodes.some((n) => n.kind === 'item' && n.status === 'taken_out');
+
+    main.innerHTML = `
+      <button class="back-row" id="back-more" type="button">${icon('arrow-left', 18)}更多</button>
+      <div class="graph-wrap">
+        <canvas id="graph-canvas" role="img" aria-label="关系图谱：${itemCount} 件物品、${roomCount} 个房间、${subCount} 个柜子、${tagCount} 个标签"></canvas>
+        <div class="graph-tools">
+          <button id="graph-zoom-in" type="button" title="放大" aria-label="放大图谱">${icon('zoom-in', 20)}</button>
+          <button id="graph-zoom-out" type="button" title="缩小" aria-label="缩小图谱">${icon('zoom-out', 20)}</button>
+          <button id="graph-reset" type="button" title="重置视图" aria-label="重置图谱视图">${icon('rotate-ccw', 20)}</button>
+        </div>
+        <div class="graph-legend">
+          <span><i class="dot item"></i>物品</span>
+          <span><i class="dot room"></i>房间</span>
+          <span><i class="dot sub"></i>柜子</span>
+          <span><i class="dot tag"></i>标签</span>
+          ${hasOut ? '<span><i class="dot out"></i>已拿出</span>' : ''}
+        </div>
+        <div class="graph-note" id="graph-note">加载中…</div>
+      </div>`;
+
+    const canvas = $('#graph-canvas');
+    graphCtl = window.drawGraph(canvas, data, { onNodeClick: handleGraphNode });
+    window.__graph = graphCtl;
+    $('#graph-zoom-in').addEventListener('click', () => graphCtl && graphCtl.zoomIn());
+    $('#graph-zoom-out').addEventListener('click', () => graphCtl && graphCtl.zoomOut());
+    $('#graph-reset').addEventListener('click', () => graphCtl && graphCtl.reset());
+    $('#back-more').addEventListener('click', backToMore);
+    const note = $('#graph-note');
+    if (data.truncated) {
+      note.innerHTML = data.shown_items === 0
+        ? `共 ${data.total_items} 件，暂无关联物品 <button class="link-btn" id="graph-show-all" type="button">显示全部</button>`
+        : `共 ${data.total_items} 件，只显示有关联的 ${data.shown_items} 件 <button class="link-btn" id="graph-show-all" type="button">显示全部</button>`;
+      $('#graph-show-all').addEventListener('click', () => renderGraphPage(true));
+    } else {
+      note.textContent = `${data.total_items} 件物品 · 点节点查看，拖动整理`;
+    }
+  } finally {
+    setBusy(false);
+    if (token === renderSeq) main.removeAttribute('aria-busy');
+  }
+}
+
+/* ---------------- 统计页 ---------------- */
 const EVENT_LABEL = {
   created: '记下了', moved: '换了位置', found: '找到了', taken_out: '拿出来了',
   returned: '放回去了', updated: '改了信息', deleted: '移到回收站', restored: '恢复了',
+};
+const EVENT_ICON = {
+  created: 'plus', moved: 'arrow-right-left', found: 'circle-check', taken_out: 'hand',
+  returned: 'rotate-ccw', updated: 'pencil', deleted: 'trash-2', restored: 'archive-restore',
 };
 
 function money(n) {
@@ -510,31 +932,54 @@ function eventText(e) {
   return `${name}：${label}`;
 }
 
-async function renderStats() {
+async function renderStats(token = ++renderSeq) {
   const [s, unused, events] = await Promise.all([
     api('/api/stats'),
     api('/api/stats/unused?days=180'),
     api('/api/events?limit=20'),
   ]);
+  if (token !== renderSeq) return;
+  if (s.item_count === 0) {
+    main.innerHTML = emptyHtml({
+      iconName: 'chart-column',
+      title: '还没有统计',
+      desc: '记下几件东西后，这里会告诉你家里有什么、哪些很久没确认。',
+      actions: `<button class="btn btn-primary" id="stats-add" type="button">${icon('plus', 18)}记一件</button>`,
+    });
+    $('#stats-add').addEventListener('click', () => openAdd());
+    return;
+  }
+  const tile = (num, label, iconName, warn = false) => `
+    <div class="stat-tile${warn ? ' is-warn' : ''}">
+      <span class="stat-ic" aria-hidden="true">${icon(iconName, 18)}</span>
+      <div class="stat-num${warn ? ' warn' : ''}">${num}</div>
+      <div class="stat-label">${label}</div>
+    </div>`;
   main.innerHTML = `
     <div class="stat-grid">
-      <div class="stat-tile"><div class="stat-num">${s.item_count}</div><div class="stat-label">物品</div></div>
-      <div class="stat-tile"><div class="stat-num">${s.location_count}</div><div class="stat-label">位置</div></div>
-      <div class="stat-tile"><div class="stat-num">${s.tag_count}</div><div class="stat-label">标签</div></div>
-      <div class="stat-tile"><div class="stat-num ${s.taken_out ? 'warn' : ''}">${s.taken_out}</div><div class="stat-label">已拿出</div></div>
-      <div class="stat-tile"><div class="stat-num ${s.unlocated ? 'warn' : ''}">${s.unlocated}</div><div class="stat-label">未定位置</div></div>
-      <div class="stat-tile"><div class="stat-num price">¥${money(s.priced_total)}</div><div class="stat-label">${s.priced_count} 件有价格</div></div>
+      ${tile(s.item_count, '物品', 'package')}
+      ${tile(s.location_count, '位置', 'map-pin')}
+      ${tile(s.tag_count, '标签', 'tags')}
+      ${tile(s.taken_out, '已拿出', 'hand', s.taken_out > 0)}
+      ${tile(s.unlocated, '未定位置', 'map-pin-off', s.unlocated > 0)}
+      <div class="stat-tile stat-price">
+        <span class="stat-ic" aria-hidden="true">${icon('wallet', 20)}</span>
+        <div class="stat-main">
+          <div class="stat-num">¥${money(s.priced_total)}</div>
+          <div class="stat-label">${s.priced_count} 件有价格</div>
+        </div>
+      </div>
     </div>
 
-    <div class="section-title">按房间分布</div>
+    <div class="section-title">${icon('map-pin', 16)}按房间分布</div>
     ${barsHtml(s.by_room)}
 
-    <div class="section-title">按标签分布</div>
+    <div class="section-title">${icon('tags', 16)}按标签分布</div>
     ${barsHtml(s.by_tag)}
 
-    <div class="section-title">久未确认（${unused.days} 天以上，${unused.items.length} 件）</div>
+    <div class="section-title">${icon('clock', 16)}久未确认（${unused.days} 天以上，${unused.items.length} 件）</div>
     ${unused.items.length ? unused.items.slice(0, 10).map((it) => `
-      <button class="unused-row" data-unused-item="${it.id}">
+      <button class="unused-row" type="button" data-unused-item="${it.id}">
         <span class="unused-main">
           <span class="unused-name">${esc(it.name)}</span>
           <span class="loc-sub">${esc(it.location_path)}</span>
@@ -542,486 +987,786 @@ async function renderStats() {
         <span class="unused-days">${it.days_since} 天没确认</span>
       </button>`).join('') : '<div class="detail-empty">半年内都确认过，挺好</div>'}
 
-    <div class="section-title">最近动态</div>
+    <div class="section-title">${icon('clock', 16)}最近动态</div>
     ${events.length ? events.map((e) => `
-      <button class="event-row" ${e.item_id ? `data-event-item="${e.item_id}"` : ''}>
-        <span class="event-type">${esc(EVENT_LABEL[e.type] || e.type)}</span>
+      <button class="event-row" type="button" ${e.item_id ? `data-event-item="${e.item_id}"` : ''}>
+        <span class="event-ic" aria-hidden="true">${icon(EVENT_ICON[e.type] || 'clock', 16)}</span>
         <span class="event-text">${esc(eventText(e))}</span>
         <span class="event-time">${esc(e.created_at.slice(5, 16))}</span>
       </button>`).join('') : '<div class="detail-empty">还没有动态</div>'}
 
-    <div class="section-title">回收站：${s.trash_count} 件</div>
-    <div class="footer-link"><a href="/api/export">导出备份（ZIP）</a></div>`;
+    <div class="linked-row">
+      <span>回收站：${s.trash_count} 件</span>
+      <button class="link-btn" id="stats-trash" type="button">查看回收站</button>
+    </div>`;
   main.querySelectorAll('[data-unused-item]').forEach((el) => el.addEventListener('click', () => {
     openItemDetail(Number(el.dataset.unusedItem));
   }));
   main.querySelectorAll('[data-event-item]').forEach((el) => el.addEventListener('click', () => {
     openItemDetail(Number(el.dataset.eventItem));
   }));
+  $('#stats-trash').addEventListener('click', () => switchTab('trash'));
 }
 
-// ---------- 标签页 ----------
+/* ---------------- 标签页 ---------------- */
 function renderTags() {
   if (!allTags.length) {
-    main.innerHTML = `<div class="empty">还没有标签<br>录入物品时展开「更多信息」就能加，比如「冬衣」「证件」「线材」</div>`;
+    main.innerHTML = emptyHtml({
+      iconName: 'tags',
+      title: '还没有标签',
+      desc: '录入物品时展开「更多信息」就能加，比如「冬衣」「证件」「线材」。',
+      actions: `<button class="btn btn-primary" id="tags-add" type="button">${icon('plus', 18)}记一件</button>`,
+    });
+    $('#tags-add').addEventListener('click', () => openAdd({ moreOpen: true }));
     return;
   }
   main.innerHTML =
-    '<div class="section-title">点一个标签，看有哪些东西</div>' +
+    `<div class="section-title">${icon('tags', 16)}点一个标签，看有哪些东西</div>` +
     allTags.map((t) => `
       <div class="tag-row-wrap">
-        <button class="tag-row" data-tag="${t.id}">
-          <span class="tag-hash">#</span><span>${esc(t.name)}</span>
+        <button class="tag-row" type="button" data-tag="${t.id}">
+          <span class="tag-hash">${icon('tag', 18)}</span>
+          <span class="tag-name">${esc(t.name)}</span>
           <span class="count">${t.item_count} 件</span>
         </button>
-        <button class="tag-del" data-del-tag="${t.id}" data-name="${esc(t.name)}" title="删除标签">✕</button>
+        <button class="tag-del" type="button" data-del-tag="${t.id}" data-name="${esc(t.name)}" title="删除标签「${esc(t.name)}」" aria-label="删除标签「${esc(t.name)}」">${icon('trash-2', 18)}</button>
       </div>`).join('');
   main.querySelectorAll('[data-tag]').forEach((el) => el.addEventListener('click', () => {
-    filterTagId = Number(el.dataset.tag);
-    filterLocationId = null;
+    const tag = allTags.find((t) => String(t.id) === el.dataset.tag);
+    if (!tag) return;
+    searchEl.value = '';
+    activeFilter = { type: 'tag', id: Number(tag.id), label: tag.name };
     switchTab('items');
   }));
   main.querySelectorAll('[data-del-tag]').forEach((el) => el.addEventListener('click', async () => {
     if (!confirm(`删除标签「${el.dataset.name}」？物品不会被删，只是去掉这个标签。`)) return;
-    try {
-      await api(`/api/tags/${el.dataset.delTag}`, { method: 'DELETE' });
-      await loadTags();
-      toast('标签已删除');
-      renderTags();
-    } catch (err) { toast(err.message); }
+    const btn = el;
+    await withBusy(btn, '', async () => {
+      try {
+        await api(`/api/tags/${el.dataset.delTag}`, { method: 'DELETE' });
+        await loadTags();
+        toast('标签已删除');
+        renderTags();
+      } catch (err) { toastErr(err); }
+    });
   }));
 }
 
+/* ---------------- 渲染与导航 ---------------- */
+const VALID_TABS = ['items', 'locations', 'tags', 'stats', 'more', 'graph', 'trash'];
+const TAB_MAP = { items: 'items', locations: 'locations', tags: 'tags', stats: 'stats', more: 'more', graph: 'more', trash: 'more' };
+const TAB_HASH = { items: 'items', locations: 'locations', tags: 'tags', stats: 'stats', more: 'more' };
+const TAB_CLICK = ['items', 'locations', 'tags', 'stats', 'more'];
+
+function urlFor(tab, q) {
+  const params = new URLSearchParams();
+  if (tab && tab !== 'items') params.set('tab', tab);
+  if (q) params.set('q', q);
+  const s = params.toString();
+  return location.pathname + (s ? '?' + s : '');
+}
+
+function updateUrl(push = false, prevTab = null) {
+  if (!history.replaceState) return;
+  try {
+    const url = urlFor(currentTab, searchEl.value.trim());
+    if (push) history.pushState({ sheet: false, tab: currentTab, prevTab }, '', url);
+    else history.replaceState({ sheet: false, tab: currentTab }, '', url);
+  } catch {}
+}
+
+function backToMore() {
+  const st = history.state;
+  if (st && st.prevTab === 'more' && st.tab === currentTab) {
+    try { history.back(); return; } catch {}
+  }
+  switchTab('more', { push: false, clearSearch: true });
+}
+
 function syncTabs() {
-  for (const t of ['items', 'locations', 'tags', 'stats', 'graph', 'trash']) {
-    const el = $('#tab-' + t);
-    if (el) el.classList.toggle('active', t === currentTab);
+  const activeKey = TAB_MAP[currentTab] || 'items';
+  for (const key of TAB_CLICK) {
+    const el = $('#tab-' + key);
+    if (!el) continue;
+    const active = key === activeKey;
+    el.classList.toggle('active', active);
+    if (active) {
+      el.setAttribute('aria-current', 'page');
+      try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch {}
+    } else {
+      el.removeAttribute('aria-current');
+    }
   }
 }
 
-function switchTab(tab) {
-  currentTab = tab;
-  if (tab !== 'items') filterLocationId = null;
-  syncTabs();
-  $('#btn-add').style.display = (tab === 'trash' || tab === 'graph') ? 'none' : '';
-  render().catch((e) => toast(e.message));
+function updateAddBtn() {
+  const hide = ['trash', 'graph', 'more', 'stats'].includes(currentTab);
+  const btn = $('#btn-add');
+  if (btn) btn.style.display = hide ? 'none' : '';
 }
 
-$('#tab-items').addEventListener('click', () => {
-  filterLocationId = null;
-  filterTagId = null;
-  switchTab('items');
-});
-$('#tab-locations').addEventListener('click', () => switchTab('locations'));
-$('#tab-tags').addEventListener('click', () => { filterTagId = null; switchTab('tags'); });
-$('#tab-stats').addEventListener('click', () => switchTab('stats'));
-$('#tab-graph').addEventListener('click', () => switchTab('graph'));
-$('#tab-trash').addEventListener('click', () => switchTab('trash'));
+function switchTab(tab, { push = true, clearSearch = false } = {}) {
+  if (!VALID_TABS.includes(tab)) tab = 'items';
+  const prevTab = currentTab;
+  if (clearSearch) searchEl.value = '';
+  currentTab = tab;
+  if (tab !== 'items') activeFilter = null;
+  syncTabs();
+  updateAddBtn();
+  updateUrl(push, prevTab);
+  render().catch(toastErr);
+}
 
-let searchTimer;
-$('#search').addEventListener('input', () => {
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => {
-    if (currentTab !== 'items' && currentTab !== 'trash') switchTab('items');
-    else renderItems().catch((e) => toast(e.message));
-  }, 250);
+function bindTabClicks() {
+  searchEl.addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      if (currentTab !== 'items' && currentTab !== 'trash') {
+        currentTab = 'items';
+        syncTabs();
+        updateAddBtn();
+      }
+      if (currentTab === 'items') activeFilter = null;
+      updateUrl(false);
+      render().catch(toastErr);
+    }, 220);
+  });
+  $('#tab-items').addEventListener('click', () => {
+    searchEl.value = '';
+    activeFilter = null;
+    switchTab('items', { push: currentTab !== 'items', clearSearch: true });
+  });
+  for (const key of ['locations', 'tags', 'stats', 'more']) {
+    $('#tab-' + key).addEventListener('click', () => {
+      if (currentTab === key) return;
+      switchTab(key, { clearSearch: true });
+    });
+  }
+}
+
+async function render() {
+  const token = ++renderSeq;
+  setBusy(true);
+  if (currentTab !== 'graph') stopGraph();
+  main.setAttribute('aria-busy', 'true');
+  try {
+    await Promise.all([loadLocations(), loadTags()]);
+    if (token !== renderSeq) return;
+    if (currentTab === 'locations') renderLocations();
+    else if (currentTab === 'tags') renderTags();
+    else if (currentTab === 'stats') await renderStats(token);
+    else if (currentTab === 'graph') await renderGraphPage(false, token);
+    else if (currentTab === 'more') await renderMore(token);
+    else await renderItems(token);
+  } catch (e) {
+    if (token === renderSeq) {
+      main.innerHTML = emptyHtml({
+        iconName: 'triangle-alert',
+        title: '加载失败',
+        desc: esc(e.message || '出错了，再试一次'),
+        actions: `<button class="btn btn-primary" id="retry-render" type="button">${icon('rotate-ccw', 18)}重试</button>`,
+      });
+      const retry = $('#retry-render');
+      if (retry) retry.addEventListener('click', () => render());
+      toastErr(e);
+    }
+  } finally {
+    if (token === renderSeq) {
+      setBusy(false);
+      main.removeAttribute('aria-busy');
+    }
+  }
+}
+
+window.addEventListener('popstate', () => {
+  if (sheetOpen) {
+    sheetHistory = false;
+    sheetGuard = null;
+    sheetDismiss = null;
+    closeSheet({ fromPop: true });
+  }
+  const params = new URLSearchParams(location.search);
+  let tab = params.get('tab');
+  if (!VALID_TABS.includes(tab)) tab = 'items';
+  const q = params.get('q') || '';
+  if (searchEl.value !== q) searchEl.value = q;
+  if (tab !== currentTab) {
+    currentTab = tab;
+    activeFilter = null;
+    syncTabs();
+    updateAddBtn();
+    render().catch(toastErr);
+  }
 });
 
-// ---------- 录入 ----------
+/* ---------------- 录入 ---------------- */
 function openAdd(init = {}) {
   let photoDataUrl = init.photoDataUrl || null;
   let locId = init.locationId !== undefined ? init.locationId : (localStorage.getItem('last_location_id') || '');
   if (locId && !locById(locId)) locId = '';
   let moreOpen = !!init.moreOpen;
   let tagState = null;
-  const snapshot = () => ({
+  let photoState = null;
+  const base = init._base || {
+    name: init.name || '',
+    note: init.note || '',
+    brand: init.brand || '',
+    model: init.model || '',
+    price: init.price ?? '',
+    photo: init.photoDataUrl || null,
+    locationId: locId,
+    tagIds: (init.tagIds || []).map(String),
+  };
+  const buildSnapshot = () => ({
     name: $('#item-name') ? $('#item-name').value : (init.name || ''),
     note: $('#item-note') ? $('#item-note').value : (init.note || ''),
     brand: $('#item-brand') ? $('#item-brand').value : (init.brand || ''),
     model: $('#item-model') ? $('#item-model').value : (init.model || ''),
     price: $('#item-price') ? $('#item-price').value : (init.price ?? ''),
-    photoDataUrl,
+    photoDataUrl: photoState ? photoState.dataUrl : photoDataUrl,
     locationId: locId,
     tagIds: tagState ? tagState.get() : (init.tagIds || []),
-    moreOpen,
+    pendingTagText: $('.tag-new-input') ? $('.tag-new-input').value : (init.pendingTagText || ''),
+    moreOpen: $('#more-box') ? $('#more-box').open : moreOpen,
+    scrollTop: $('#sheet-body') ? $('#sheet-body').scrollTop : (init.scrollTop || 0),
+    _base: base,
+  });
+  const draftDirty = () => {
+    const s = buildSnapshot();
+    return s.name.trim() !== String(base.name || '').trim() ||
+      s.note.trim() !== String(base.note || '').trim() ||
+      s.brand.trim() !== String(base.brand || '').trim() ||
+      s.model.trim() !== String(base.model || '').trim() ||
+      String(s.price).trim() !== String(base.price ?? '').trim() ||
+      (s.photoDataUrl || null) !== (base.photo || null) ||
+      String(s.locationId || '') !== String(base.locationId || '') ||
+      JSON.stringify([...s.tagIds].map(String).sort()) !== JSON.stringify([...base.tagIds].map(String).sort());
+  };
+
+  openSheet({
+    title: '记一件',
+    guard: () => (draftDirty() ? '还没记好，确定放弃吗？' : ''),
+    scrollTop: init.scrollTop || 0,
+    html: `
+      <div class="field">
+        <div class="photo-field">
+          <button class="photo-pick" id="photo-pick" type="button"></button>
+          <button class="photo-remove" id="photo-remove" type="button" hidden aria-label="去掉照片">${icon('x', 16)}去掉</button>
+        </div>
+        <input type="file" id="photo-input" accept="image/*" capture="environment" hidden>
+      </div>
+      <div class="field">
+        <label for="item-name">这是什么</label>
+        <input type="text" id="item-name" value="${esc(init.name || '')}" placeholder="比如：备用钥匙" autocomplete="off" maxlength="60">
+      </div>
+      <div class="field">
+        <label for="add-pick-loc">放在哪</label>
+        <button class="pick-row" id="add-pick-loc" type="button">
+          ${locThumb(locById(locId))}
+          <span class="pick-text">${locId ? esc(locById(locId).path) : '选择位置（也可以先不定）'}</span>
+          <span class="arrow">${icon('chevron-right', 20)}</span>
+        </button>
+        ${!locations.length ? `<div class="inline-hint">还没有位置，先建一个房间（比如卧室）
+          <button class="link-btn" id="add-new-room" type="button">${icon('plus', 14)}新建房间</button></div>` : ''}
+      </div>
+      <details class="more" id="more-box" ${moreOpen ? 'open' : ''}>
+        <summary><span>更多信息（品牌 / 型号 / 价格 / 标签 / 备注）</span><span class="more-caret">${icon('chevron-down', 18)}</span></summary>
+        <div class="field">
+          <label for="item-brand">品牌（选填）</label>
+          <input type="text" id="item-brand" value="${esc(init.brand || '')}" placeholder="比如：华为" autocomplete="off" maxlength="60">
+        </div>
+        <div class="field">
+          <label for="item-model">型号（选填）</label>
+          <input type="text" id="item-model" value="${esc(init.model || '')}" placeholder="比如：Mate 60" autocomplete="off" maxlength="60">
+        </div>
+        <div class="field">
+          <label for="item-price">价格（元，选填）</label>
+          <input type="text" id="item-price" inputmode="decimal" value="${esc(init.price ?? '')}" placeholder="比如：5999" autocomplete="off" maxlength="10">
+        </div>
+        <div class="field">
+          <label>标签</label>
+          <div class="tag-picker" id="add-tags" role="group" aria-label="标签"></div>
+        </div>
+        <div class="field">
+          <label for="item-note">备注（选填）</label>
+          <input type="text" id="item-note" value="${esc(init.note || '')}" placeholder="比如：和电池放一起" autocomplete="off" maxlength="1000">
+        </div>
+      </details>`,
+    foot: `
+      <button class="btn btn-ghost" id="add-cancel" type="button">取消</button>
+      <button class="btn btn-primary" id="add-save" type="button">记好了</button>`,
   });
 
-  openSheet(`
-    <h2>记一件</h2>
-    <div class="field">
-      <button class="photo-pick" id="photo-pick" type="button"></button>
-      <input type="file" id="photo-input" accept="image/*" capture="environment" hidden>
-    </div>
-    <div class="field">
-      <label>这是什么</label>
-      <input type="text" id="item-name" value="${esc(init.name || '')}" placeholder="比如：备用钥匙" autocomplete="off">
-    </div>
-    <div class="field">
-      <label>放在哪</label>
-      <button class="pick-row" id="add-pick-loc" type="button">
-        ${locThumb(locById(locId))}
-        <span class="pick-text">${locId ? esc(locById(locId).path) : '（先不定位置）'}</span>
-        <span class="arrow">›</span>
-      </button>
-    </div>
-    <details class="more" id="more-box" ${moreOpen ? 'open' : ''}>
-      <summary>更多信息（品牌 / 型号 / 价格 / 标签 / 备注）</summary>
-      <div class="field">
-        <label>品牌（可空）</label>
-        <input type="text" id="item-brand" value="${esc(init.brand || '')}" placeholder="比如：华为" autocomplete="off">
-      </div>
-      <div class="field">
-        <label>型号（可空）</label>
-        <input type="text" id="item-model" value="${esc(init.model || '')}" placeholder="比如：Mate 60" autocomplete="off">
-      </div>
-      <div class="field">
-        <label>价格（元，可空）</label>
-        <input type="text" id="item-price" inputmode="decimal" value="${esc(init.price ?? '')}" placeholder="比如：5999" autocomplete="off">
-      </div>
-      <div class="field">
-        <label>标签</label>
-        <div class="tag-picker" id="add-tags"></div>
-      </div>
-      <div class="field">
-        <label>备注（可空）</label>
-        <input type="text" id="item-note" value="${esc(init.note || '')}" placeholder="比如：和电池放一起" autocomplete="off">
-      </div>
-    </details>
-    <div class="row-btns">
-      <button class="btn btn-ghost" id="add-cancel">取消</button>
-      <button class="btn btn-primary" id="add-save">记好了</button>
-    </div>`);
-
-  const photoState = bindPhotoPicker2(photoDataUrl);
+  photoState = bindPhotoPicker(photoDataUrl, null);
   tagState = mountTagPicker($('#add-tags'), init.tagIds || []);
+  if (init.pendingTagText) {
+    const ti = $('.tag-new-input');
+    if (ti) ti.value = init.pendingTagText;
+  }
   $('#more-box').addEventListener('toggle', () => { moreOpen = $('#more-box').open; });
 
   $('#add-pick-loc').addEventListener('click', () => {
-    const keep = snapshot();
-    keep.photoDataUrl = photoState.get();
+    const keep = buildSnapshot();
     openLocationPicker({
       currentId: locId,
+      mode: 'pick',
+      allowEmpty: true,
       onPick: (id) => { locId = id || ''; openAdd({ ...keep, locationId: id || '' }); },
-      onCancel: () => openAdd(keep),
+      onDismiss: () => openAdd(keep),
+    });
+  });
+  const newRoomBtn = $('#add-new-room');
+  if (newRoomBtn) newRoomBtn.addEventListener('click', () => {
+    const keep = buildSnapshot();
+    openLocationForm({
+      parentId: null,
+      nested: true,
+      onDone: (id) => { locId = id; openAdd({ ...keep, locationId: id }); },
+      onDismiss: () => openAdd(keep),
     });
   });
 
-  $('#add-cancel').addEventListener('click', closeSheet);
+  $('#add-cancel').addEventListener('click', attemptSheetDismiss);
   $('#add-save').addEventListener('click', async (e) => {
-    const name = $('#item-name').value.trim();
-    if (!name) return toast('先给它起个名字');
-    e.target.disabled = true;
-    try {
-      await api('/api/items', {
-        method: 'POST',
-        body: JSON.stringify({
-          name,
-          note: $('#item-note').value.trim(),
-          brand: $('#item-brand').value.trim(),
-          model: $('#item-model').value.trim(),
-          price: $('#item-price').value.trim() === '' ? null : Number($('#item-price').value.trim()),
-          tags: tagState.get(),
-          location_id: locId ? Number(locId) : null,
-          photo_data_url: photoState.get(),
-        }),
-      });
-      if (locId) localStorage.setItem('last_location_id', locId);
-      closeSheet();
-      toast(`记好了：${name}`);
-      filterLocationId = null;
-      filterTagId = null;
-      switchTab('items');
-    } catch (err) {
-      e.target.disabled = false;
-      toast(err.message);
+    const root = $('#sheet-body');
+    clearFormErrors(root);
+    const nameInput = $('#item-name');
+    const name = nameInput.value.trim();
+    if (!name) { setFieldError(nameInput, '先给它起个名字'); return; }
+    const priceRaw = $('#item-price').value.trim();
+    let price = null;
+    if (priceRaw !== '') {
+      const n = Number(priceRaw);
+      if (!Number.isFinite(n) || n < 0 || n > 9999999) {
+        setFieldError($('#item-price'), '价格填 0–9999999 之间的数字，比如 5999');
+        return;
+      }
+      price = n;
     }
+    await withBusy(e.currentTarget, '保存中…', async () => {
+      try {
+        await api('/api/items', {
+          method: 'POST',
+          body: JSON.stringify({
+            name,
+            note: $('#item-note').value.trim(),
+            brand: $('#item-brand').value.trim(),
+            model: $('#item-model').value.trim(),
+            price,
+            tags: tagState.get(),
+            location_id: locId ? Number(locId) : null,
+            photo_data_url: photoState.dataUrl,
+          }),
+        });
+        if (locId) localStorage.setItem('last_location_id', locId);
+        searchEl.value = '';
+        activeFilter = null;
+        currentTab = 'items';
+        syncTabs();
+        updateAddBtn();
+        closeSheetProgrammatic();
+        updateUrl(false);
+        toast(locId ? `记好了：${name}` : `记好了：${name} · 还没放位置，记得补上`);
+        render().catch(toastErr);
+      } catch (err) {
+        toastErr(err);
+      }
+    });
   });
 }
 
-// 录入/详情里共用的照片状态绑定：直接返回 dataUrl，便于重开弹层时保留
-function bindPhotoPicker2(initialDataUrl) {
-  let dataUrl = initialDataUrl || null;
-  const input = $('#photo-input');
-  const pick = $('#photo-pick');
-  const render = () => {
-    pick.innerHTML = dataUrl
-      ? `<img src="${dataUrl}" alt="">`
-      : `<span class="cam">📷</span><span>拍张照（也可以不拍）</span>`;
-  };
-  pick.addEventListener('click', () => input.click());
-  input.addEventListener('change', async () => {
-    if (!input.files[0]) return;
-    try {
-      dataUrl = await compressPhoto(input.files[0]);
-      render();
-    } catch { toast('这张照片读不了，换一张试试'); }
+/* ---------------- 详情 / 关联 / 编辑 / 删除 ---------------- */
+async function openItemDetail(id, opts = {}) {
+  const back = opts.back || null;
+  openSheet({
+    title: '加载中…',
+    nested: !!back,
+    onDismiss: back || null,
+    html: `<div class="loading-row" role="status">${icon('loader-circle', 20, 'spin')} 加载中…</div>`,
   });
-  render();
-  return { get: () => dataUrl };
-}
-$('#btn-add').addEventListener('click', () => openAdd());
-
-// ---------- 详情 / 关联 / 编辑 / 删除 ----------
-async function openItemDetail(id, { edit = false } = {}) {
+  sheet._loadId = id;
   try {
     const item = await api(`/api/items/${id}`);
-    if (edit) openDetailEdit(item);
-    else openDetailView(item);
-  } catch (e) { toast(e.message); }
+    if (!sheetOpen || sheet._loadId !== id) return;
+    if (opts.edit) openDetailEdit(item, opts);
+    else openDetailView(item, opts);
+  } catch (e) {
+    if (!sheetOpen || sheet._loadId !== id) return;
+    openSheet({
+      title: '没加载出来',
+      nested: !!back,
+      onDismiss: back || null,
+      html: emptyHtml({
+        iconName: 'circle-alert',
+        title: '没加载出来',
+        desc: esc(e.message),
+        actions: `<button class="btn btn-primary" id="detail-retry" type="button">重试</button>`,
+      }),
+    });
+    const retry = $('#detail-retry');
+    if (retry) retry.addEventListener('click', () => openItemDetail(id, opts));
+  }
 }
 
 function statusBadge(item) {
   if (item.deleted_at) return '';
-  if (item.status === 'taken_out') return '<span class="badge badge-out">已拿出</span>';
-  if (!item.location_id) return '<span class="badge badge-unlocated">未定位置</span>';
+  if (item.status === 'taken_out') return `<span class="badge badge-out">${icon('hand', 13)}已拿出</span>`;
+  if (!item.location_id) return `<span class="badge badge-unlocated">未定位置</span>`;
   return '';
 }
 
-function fmtConfirmed(item) {
-  if (!item.last_confirmed_at) return '还没确认过位置';
-  return `最后确认：${item.last_confirmed_at.slice(0, 16)}`;
-}
-
 function linkListHtml(list) {
-  if (!list.length) return '<div class="detail-empty">还没有</div>';
   return list.map((l) => `
     <div class="link-item">
-      <button class="link-open" data-open-item="${l.id}">
-        ${l.photo_url ? `<img class="link-thumb" src="${l.photo_url}" alt="">` : '<div class="link-thumb">📦</div>'}
+      <button class="link-open" type="button" data-open-item="${l.id}">
+        ${l.photo_url
+          ? `<img class="link-thumb" src="${l.photo_url}" alt="" loading="lazy" decoding="async">`
+          : `<div class="link-thumb" aria-hidden="true">${icon('package', 20)}</div>`}
         <span class="link-text">
           <span class="link-name">${esc(l.name)}</span>
           <span class="loc-sub">${esc(l.location_path)}</span>
         </span>
       </button>
-      <button class="link-x" data-unlink="${l.id}" title="取消关联">✕</button>
+      <button class="link-x" type="button" data-unlink="${l.id}" data-name="${esc(l.name)}" title="取消关联「${esc(l.name)}」" aria-label="取消关联「${esc(l.name)}」">${icon('unlink', 18)}</button>
     </div>`).join('');
 }
 
-function openDetailView(item) {
+function openDetailView(item, { back = null } = {}) {
   if (item.deleted_at) {
-    openSheet(`
-      ${item.photo_url ? `<img class="detail-photo" src="${item.photo_url}" alt="">` : ''}
-      <h2>${esc(item.name)}</h2>
-      <div class="detail-loc">📍 ${esc(item.location_path)}</div>
-      ${item.tags.length ? `<div class="chip-row">${item.tags.map((t) => `<span class="tag-chip on">#${esc(t.name)}</span>`).join('')}</div>` : ''}
-      <div class="row-btns">
-        <button class="btn btn-ghost" id="d-close">关闭</button>
-        <button class="btn btn-primary" id="d-restore">恢复</button>
-        <button class="btn btn-danger" id="d-purge">彻底删除</button>
-      </div>`);
-    $('#d-close').addEventListener('click', closeSheet);
-    $('#d-restore').addEventListener('click', async () => {
-      await api(`/api/items/${item.id}/restore`, { method: 'POST', body: '{}' });
-      closeSheet(); toast('已恢复'); render();
+    openSheet({
+      title: '回收站里的物品',
+      nested: true,
+      onDismiss: () => { closeSheet(); },
+      html: `
+        ${item.photo_url ? `<img class="detail-photo" src="${item.photo_url}" alt="" loading="lazy" decoding="async">` : ''}
+        <div class="detail-title-row"><h2>${esc(item.name)}</h2></div>
+        <div class="detail-title-row">
+          <div class="detail-loc">${icon('map-pin', 18)}<span>${esc(item.location_path)}</span></div>
+        </div>
+        <div class="detail-confirm">恢复后会回到这个位置。</div>
+        ${item.tags.length ? `<div class="chip-row">${item.tags.map((t) => `<span class="tag-chip on">#${esc(t.name)}</span>`).join('')}</div>` : ''}`,
+      foot: `
+        <button class="btn btn-danger" id="d-purge" type="button">${icon('trash-2', 18)}彻底删除</button>
+        <button class="btn btn-primary" id="d-restore" type="button">${icon('archive-restore', 18)}恢复</button>`,
     });
-    $('#d-purge').addEventListener('click', async () => {
-      if (!confirm(`彻底删除「${item.name}」？照片也会一起删掉。`)) return;
-      await api(`/api/items/${item.id}?permanent=1`, { method: 'DELETE' });
-      closeSheet(); toast('已彻底删除'); render();
+    $('#d-restore').addEventListener('click', async (e) => {
+      await withBusy(e.currentTarget, '恢复中…', async () => {
+        try {
+          await api(`/api/items/${item.id}/restore`, { method: 'POST', body: '{}' });
+          closeSheetProgrammatic();
+          toast('已恢复');
+          render().catch(toastErr);
+        } catch (err) { toastErr(err); }
+      });
+    });
+    $('#d-purge').addEventListener('click', async (e) => {
+      if (!confirm(`彻底删除「${item.name}」？照片也会一起删掉，不能恢复。`)) return;
+      await withBusy(e.currentTarget, '删除中…', async () => {
+        try {
+          await api(`/api/items/${item.id}?permanent=1`, { method: 'DELETE' });
+          closeSheetProgrammatic();
+          toast('已彻底删除');
+          render().catch(toastErr);
+        } catch (err) { toastErr(err); }
+      });
     });
     return;
   }
+
   const hasMore = item.brand || item.model || item.price != null || item.note;
-  openSheet(`
-    ${item.photo_url ? `<img class="detail-photo" src="${item.photo_url}" alt="">` : ''}
-    <div class="detail-title-row">
-      <h2>${esc(item.name)}</h2>
-      ${statusBadge(item)}
-    </div>
-    <div class="detail-loc">📍 ${esc(item.location_path)}</div>
-    <div class="detail-confirm">${fmtConfirmed(item)}</div>
-    ${item.tags.length ? `<div class="chip-row">${item.tags.map((t) => `<span class="tag-chip on">#${esc(t.name)}</span>`).join('')}</div>` : ''}
-    ${hasMore ? `
-    <div class="info-grid">
-      ${item.brand ? `<div class="info-item"><span>品牌</span><b>${esc(item.brand)}</b></div>` : ''}
-      ${item.model ? `<div class="info-item"><span>型号</span><b>${esc(item.model)}</b></div>` : ''}
-      ${item.price != null ? `<div class="info-item"><span>价格</span><b>¥ ${esc(item.price)}</b></div>` : ''}
-    </div>
-    ${item.note ? `<div class="note-box">${esc(item.note)}</div>` : ''}` : ''}
+  const primary = item.status === 'taken_out'
+    ? `<button class="btn btn-primary wide-btn" id="d-return" type="button">${icon('rotate-ccw', 20)}放回去</button>`
+    : `<button class="btn btn-primary wide-btn" id="d-found" type="button">${icon('circle-check', 20)}找到了</button>`;
 
-    <div class="link-section">
-      <h3>关联物品 <button class="link-btn" id="add-link">＋ 关联一件</button></h3>
-      ${linkListHtml(item.links)}
-      <h3>被关联</h3>
-      ${linkListHtml(item.backlinks)}
-    </div>
+  openSheet({
+    title: esc(item.name),
+    nested: !!back,
+    onDismiss: back || null,
+    html: `
+      ${item.photo_url
+        ? `<img class="detail-photo" src="${item.photo_url}" alt="${esc(item.name)}" loading="lazy" decoding="async">`
+        : `<div class="detail-photo ph" aria-hidden="true">${icon('package', 44)}</div>`}
+      <div class="detail-title-row">
+        <div class="detail-loc">${icon('map-pin', 18)}<span>${esc(item.location_path)}</span></div>
+        ${statusBadge(item)}
+      </div>
+      <div class="detail-confirm" title="${esc(item.last_confirmed_at || '')}">${esc(fmtConfirmed(item))}</div>
+      ${item.tags.length ? `<div class="chip-row">${item.tags.map((t) => `<span class="tag-chip on">#${esc(t.name)}</span>`).join('')}</div>` : ''}
+      ${primary}
+      ${hasMore ? `
+      <div class="info-grid">
+        ${item.brand ? `<div class="info-item"><span>品牌</span><b>${esc(item.brand)}</b></div>` : ''}
+        ${item.model ? `<div class="info-item"><span>型号</span><b>${esc(item.model)}</b></div>` : ''}
+        ${item.price != null ? `<div class="info-item"><span>价格</span><b>¥ ${esc(item.price)}</b></div>` : ''}
+      </div>
+      ${item.note ? `<div class="note-box">${esc(item.note)}</div>` : ''}` : ''}
+      <div class="link-section">
+        <h3>${icon('link-2', 16)}关联物品</h3>
+        ${item.links.length ? linkListHtml(item.links) : '<div class="detail-empty">还没有关联的物品</div>'}
+        <button class="link-add-btn" id="add-link" type="button">${icon('link', 16)}关联一件</button>
+        ${item.backlinks.length ? `
+          <h3>${icon('link-2', 16)}这些物品也关联了它</h3>
+          ${linkListHtml(item.backlinks)}` : ''}
+      </div>`,
+    foot: `
+      <button class="btn btn-danger" id="d-delete" type="button">${icon('trash-2', 18)}移到回收站</button>
+      <button class="btn btn-ghost" id="d-edit" type="button">${icon('pencil', 18)}编辑</button>`,
+  });
 
-    ${item.status === 'taken_out'
-      ? '<button class="btn btn-primary wide-btn" id="d-return">放回去</button>'
-      : '<button class="btn btn-primary wide-btn" id="d-found">找到了</button>'}
-    <div class="row-btns">
-      <button class="btn btn-danger" id="d-delete">删除</button>
-      <button class="btn btn-ghost" id="d-edit">编辑</button>
-      <button class="btn btn-primary" id="d-close">关闭</button>
-    </div>`);
-
-  $('#d-close').addEventListener('click', closeSheet);
-  $('#d-edit').addEventListener('click', () => openDetailEdit(item));
-  $('#add-link').addEventListener('click', () => openLinkPicker(item));
+  $('#d-edit').addEventListener('click', () => openDetailEdit(item, { back }));
+  $('#add-link').addEventListener('click', () => openLinkPicker(item, { back: back || null }));
   const foundBtn = $('#d-found');
-  if (foundBtn) foundBtn.addEventListener('click', () => openFoundSheet(item));
+  if (foundBtn) foundBtn.addEventListener('click', () => openFoundSheet(item, { back }));
   const returnBtn = $('#d-return');
-  if (returnBtn) returnBtn.addEventListener('click', () => openReturnSheet(item));
-  $('#d-delete').addEventListener('click', async () => {
+  if (returnBtn) returnBtn.addEventListener('click', () => openReturnSheet(item, { back }));
+  $('#d-delete').addEventListener('click', async (e) => {
     if (!confirm(`把「${item.name}」移到回收站？`)) return;
-    await api(`/api/items/${item.id}`, { method: 'DELETE' });
-    closeSheet(); toast('已移到回收站'); render();
+    await withBusy(e.currentTarget, '处理中…', async () => {
+      try {
+        await api(`/api/items/${item.id}`, { method: 'DELETE' });
+        closeSheetProgrammatic();
+        toast('已移到回收站');
+        render().catch(toastErr);
+      } catch (err) { toastErr(err); }
+    });
   });
   sheet.querySelectorAll('[data-open-item]').forEach((el) => el.addEventListener('click', () => {
-    openItemDetail(Number(el.dataset.openItem));
+    openItemDetail(Number(el.dataset.openItem), { back: () => openItemDetail(item.id, { back }) });
   }));
   sheet.querySelectorAll('[data-unlink]').forEach((el) => el.addEventListener('click', async () => {
-    try {
-      await api(`/api/items/${item.id}/links?linked_item_id=${el.dataset.unlink}`, { method: 'DELETE' });
-      toast('已取消关联');
-      openItemDetail(item.id);
-    } catch (e) { toast(e.message); }
+    if (!confirm(`取消和「${el.dataset.name}」的关联？`)) return;
+    await withBusy(el, '', async () => {
+      try {
+        await api(`/api/items/${item.id}/links?linked_item_id=${el.dataset.unlink}`, { method: 'DELETE' });
+        toast('已取消关联');
+        openItemDetail(item.id, { back });
+      } catch (err) { toastErr(err); }
+    });
   }));
 }
 
-// ---------- 找到了 / 放回去 ----------
-function openFoundSheet(item) {
-  openSheet(`
-    <h2>找到了「${esc(item.name)}」</h2>
-    <div class="choice-list">
-      <button class="choice" data-found="keep">
-        <b>放回原处</b><span>确认还在：${esc(item.location_path)}</span>
-      </button>
-      <button class="choice" data-found="move">
-        <b>换个位置</b><span>它被挪到别处了，选个新位置</span>
-      </button>
-      <button class="choice" data-found="take_out">
-        <b>拿出来用了</b><span>标记「已拿出」，用完记得放回去</span>
-      </button>
-    </div>
-    <button class="btn btn-ghost" id="found-cancel" style="width:100%;">取消</button>`);
-  $('#found-cancel').addEventListener('click', () => openItemDetail(item.id));
+/* ---------------- 找到了 / 放回去 ---------------- */
+function choiceHtml(attr, value, iconName, title, desc, recommended = false) {
+  return `<button class="choice${recommended ? ' recommended' : ''}" type="button" data-${attr}="${value}">
+    <span class="choice-icon" aria-hidden="true">${icon(iconName, 20)}</span>
+    <span class="choice-text"><b>${title}</b><span>${desc}</span></span>
+    <span class="chev" aria-hidden="true">${icon('chevron-right', 18)}</span>
+  </button>`;
+}
+
+function openFoundSheet(item, { back = null } = {}) {
+  const backToDetail = () => openItemDetail(item.id, { back });
+  const hasLoc = !!item.location_id;
+  openSheet({
+    title: `找到了「${esc(item.name)}」`,
+    nested: true,
+    onDismiss: backToDetail,
+    html: `
+      <div class="choice-list">
+        ${hasLoc
+          ? choiceHtml('found', 'keep', 'circle-check', '放回原处', `确认还在：${esc(item.location_path)}`, true)
+          : choiceHtml('found', 'move', 'map-pin', '选个位置放好', '它还没有位置，选一下放在哪', true)}
+        ${hasLoc ? choiceHtml('found', 'move', 'arrow-right-left', '换个位置', '它被挪到别处了，选个新位置') : ''}
+        ${choiceHtml('found', 'take_out', 'hand', '拿出来用了', '标记「已拿出」，用完记得放回去')}
+      </div>`,
+    foot: `<button class="btn btn-ghost" id="found-cancel" type="button">取消</button>`,
+  });
+  $('#found-cancel').addEventListener('click', () => attemptSheetDismiss());
+  const setDisabled = (on) => sheet.querySelectorAll('.choice').forEach((b) => {
+    b.disabled = on;
+    if (on) b.setAttribute('aria-busy', 'true'); else b.removeAttribute('aria-busy');
+  });
   sheet.querySelectorAll('[data-found]').forEach((el) => el.addEventListener('click', async () => {
     const action = el.dataset.found;
     if (action === 'move') {
       openLocationPicker({
-        currentId: item.location_id,
+        currentId: hasLoc ? item.location_id : null,
+        mode: 'move',
+        allowEmpty: false,
         onPick: async (locId) => {
-          if (!locId) { toast('选一个具体位置'); return; }
+          if (!locId) { toast('选一个具体位置', true); return; }
           await doFound(item, 'move', locId);
         },
-        onCancel: () => openFoundSheet(item),
+        onDismiss: () => openFoundSheet(item, { back }),
       });
       return;
     }
-    await doFound(item, action, null);
+    if (sheetBusy > 0) return;
+    setDisabled(true);
+    sheetBusy++;
+    try {
+      await doFound(item, action, null);
+    } catch (e) {
+      toastErr(e);
+      setDisabled(false);
+    } finally {
+      sheetBusy = Math.max(0, sheetBusy - 1);
+    }
   }));
 }
 
 async function doFound(item, action, locationId) {
-  try {
-    const updated = await api(`/api/items/${item.id}/found`, {
-      method: 'POST',
-      body: JSON.stringify({ action, location_id: locationId || undefined }),
-    });
-    toast(action === 'take_out' ? '已标记拿出，记得放回去' : action === 'move' ? '位置已更新' : '确认好了');
-    await render();
-    openItemDetail(updated.id);
-  } catch (e) { toast(e.message); }
+  const updated = await api(`/api/items/${item.id}/found`, {
+    method: 'POST',
+    body: JSON.stringify({ action, location_id: locationId || undefined }),
+  });
+  toast(action === 'take_out' ? '已标记拿出，记得放回去' : action === 'move' ? '位置已更新' : '确认好了');
+  await render();
+  openItemDetail(updated.id);
 }
 
-function openReturnSheet(item) {
-  openSheet(`
-    <h2>把「${esc(item.name)}」放回去</h2>
-    <div class="choice-list">
-      <button class="choice" data-return="here">
-        <b>放回原位</b><span>${esc(item.location_path)}</span>
-      </button>
-      <button class="choice" data-return="other">
-        <b>换个位置放回</b><span>选一个新位置</span>
-      </button>
-    </div>
-    <button class="btn btn-ghost" id="return-cancel" style="width:100%;">取消</button>`);
-  $('#return-cancel').addEventListener('click', () => openItemDetail(item.id));
+function openReturnSheet(item, { back = null } = {}) {
+  const backToDetail = () => openItemDetail(item.id, { back });
+  const hasLoc = !!item.location_id;
+  openSheet({
+    title: `把「${esc(item.name)}」放回去`,
+    nested: true,
+    onDismiss: backToDetail,
+    html: `
+      <div class="choice-list">
+        ${hasLoc
+          ? choiceHtml('return', 'here', 'rotate-ccw', '放回原位', esc(item.location_path), true)
+          : choiceHtml('return', 'other', 'map-pin', '选个位置放回', '它还没有位置，选一下放在哪', true)}
+        ${hasLoc ? choiceHtml('return', 'other', 'arrow-right-left', '换个位置放回', '选一个新位置') : ''}
+      </div>`,
+    foot: `<button class="btn btn-ghost" id="return-cancel" type="button">取消</button>`,
+  });
+  $('#return-cancel').addEventListener('click', () => attemptSheetDismiss());
+  const setDisabled = (on) => sheet.querySelectorAll('.choice').forEach((b) => {
+    b.disabled = on;
+    if (on) b.setAttribute('aria-busy', 'true'); else b.removeAttribute('aria-busy');
+  });
   sheet.querySelectorAll('[data-return]').forEach((el) => el.addEventListener('click', async () => {
-    if (el.dataset.return === 'here') { await doReturn(item, null); return; }
-    openLocationPicker({
-      currentId: item.location_id,
-      onPick: async (locId) => {
-        if (!locId) { toast('选一个具体位置'); return; }
-        await doReturn(item, locId);
-      },
-      onCancel: () => openReturnSheet(item),
-    });
+    if (sheetBusy > 0) return;
+    if (el.dataset.return === 'other') {
+      openLocationPicker({
+        currentId: hasLoc ? item.location_id : null,
+        mode: 'return',
+        allowEmpty: false,
+        onPick: async (locId) => {
+          if (!locId) { toast('选一个具体位置', true); return; }
+          await doReturn(item, locId);
+        },
+        onDismiss: () => openReturnSheet(item, { back }),
+      });
+      return;
+    }
+    setDisabled(true);
+    sheetBusy++;
+    try {
+      await doReturn(item, null);
+    } catch (e) {
+      toastErr(e);
+      setDisabled(false);
+    } finally {
+      sheetBusy = Math.max(0, sheetBusy - 1);
+    }
   }));
 }
 
 async function doReturn(item, locationId) {
-  try {
-    const updated = await api(`/api/items/${item.id}/return`, {
-      method: 'POST',
-      body: JSON.stringify(locationId ? { location_id: locationId } : {}),
-    });
-    toast('放回去了');
-    await render();
-    openItemDetail(updated.id);
-  } catch (e) { toast(e.message); }
+  const updated = await api(`/api/items/${item.id}/return`, {
+    method: 'POST',
+    body: JSON.stringify(locationId ? { location_id: locationId } : {}),
+  });
+  toast('放回去了');
+  await render();
+  openItemDetail(updated.id);
 }
 
-// 从物品里搜一件来关联
-async function openLinkPicker(item) {
+/* ---------------- 关联选择器 ---------------- */
+function openLinkPicker(item, { back = null } = {}) {
+  const backToDetail = () => openItemDetail(item.id, { back });
   const exclude = new Set([item.id, ...item.links.map((l) => l.id), ...item.backlinks.map((l) => l.id)]);
-  openSheet(`
-    <h2>关联一件东西</h2>
-    <div class="field">
-      <input type="search" id="link-search" class="search" placeholder="🔍 搜名字、品牌、型号…" autocomplete="off">
-    </div>
-    <div id="link-results" class="pick-list"></div>
-    <div class="row-btns">
-      <button class="btn btn-ghost" id="link-back">返回</button>
-    </div>`);
-  $('#link-back').addEventListener('click', () => openItemDetail(item.id));
+  openSheet({
+    title: '关联一件东西',
+    nested: true,
+    onDismiss: backToDetail,
+    html: `
+      <div class="field">
+        <label class="sr-only" for="link-search">搜索要关联的物品</label>
+        <div class="search-wrap">
+          <span class="search-ic" aria-hidden="true">${icon('search', 20)}</span>
+          <input type="search" id="link-search" class="search" placeholder="搜名字、品牌、型号…" autocomplete="off" maxlength="60">
+        </div>
+      </div>
+      <div id="link-results" class="pick-list" aria-live="polite"></div>`,
+  });
   const results = $('#link-results');
   const draw = async (q = '') => {
-    const items = await api('/api/items?' + new URLSearchParams(q ? { q } : {}).toString());
-    const list = items.filter((i) => !exclude.has(i.id));
-    results.innerHTML = list.length ? list.map((i) => `
-      <button class="pick-item" data-link="${i.id}">
-        ${i.photo_url ? `<img class="loc-thumb" src="${i.photo_url}" alt="">` : '<div class="loc-thumb">📦</div>'}
-        <span class="pick-text2">
-          <span>${esc(i.name)}</span>
-          <span class="loc-sub">${esc(i.location_path)}</span>
-        </span>
-      </button>`).join('') : '<div class="empty" style="padding:24px 0;">没有可关联的东西</div>';
-    results.querySelectorAll('[data-link]').forEach((el) => el.addEventListener('click', async () => {
-      try {
-        await api(`/api/items/${item.id}/links`, {
-          method: 'POST',
-          body: JSON.stringify({ linked_item_id: Number(el.dataset.link) }),
-        });
-        toast('已关联');
-        openItemDetail(item.id);
-      } catch (e) { toast(e.message); }
-    }));
+    const token = ++linkPickerSeq;
+    try {
+      const items = await api('/api/items?' + new URLSearchParams(q ? { q } : {}).toString());
+      if (token !== linkPickerSeq || !sheetOpen) return;
+      const list = items.filter((i) => !exclude.has(i.id));
+      results.innerHTML = list.length ? list.map((i) => `
+        <button class="pick-item" type="button" data-link="${i.id}">
+          ${i.photo_url
+            ? `<img class="loc-thumb" src="${i.photo_url}" alt="" loading="lazy" decoding="async">`
+            : `<div class="loc-thumb" aria-hidden="true">${icon('package', 20)}</div>`}
+          <span class="pick-text2">
+            <span>${esc(i.name)}</span>
+            <span class="loc-sub">${esc(i.location_path)}</span>
+          </span>
+        </button>`).join('') : `<div class="empty">${icon('package-search', 24)}<div>没有可关联的东西</div></div>`;
+      results.querySelectorAll('[data-link]').forEach((el) => el.addEventListener('click', async () => {
+        if (sheetBusy > 0) return;
+        const token2 = Symbol('link');
+        sheet._pickToken = token2;
+        results.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+        try {
+          await api(`/api/items/${item.id}/links`, {
+            method: 'POST',
+            body: JSON.stringify({ linked_item_id: Number(el.dataset.link) }),
+          });
+          toast('已关联');
+          openItemDetail(item.id, { back });
+        } catch (err) {
+          toastErr(err);
+          if (sheet._pickToken === token2) results.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+        }
+      }));
+    } catch (err) {
+      if (token === linkPickerSeq) { results.innerHTML = `<div class="empty">${esc(err.message)}</div>`; toastErr(err); }
+    }
   };
-  let t;
+  let linkPickerTimer = null;
   $('#link-search').addEventListener('input', (e) => {
-    clearTimeout(t);
-    t = setTimeout(() => draw(e.target.value.trim()).catch((err) => toast(err.message)), 250);
+    clearTimeout(linkPickerTimer);
+    linkPickerTimer = setTimeout(() => draw(e.target.value.trim()), 250);
   });
-  $('#link-search').focus();
-  draw().catch((e) => toast(e.message));
+  if (window.matchMedia && window.matchMedia('(pointer: fine)').matches) $('#link-search').focus();
+  draw();
 }
+let linkPickerSeq = 0;
 
-// 编辑现有物品（详情里的「编辑」）
-function openDetailEdit(item) {
-  const cur = {
-    name: item.name,
-    note: item.note,
-    location_id: item.location_id,
+/* ---------------- 编辑物品 ---------------- */
+function openDetailEdit(item, opts = {}) {
+  const { back = null, base: baseOverride = null, scrollTop = 0, pendingTagText: initPendingTag = '' } = opts;
+  const base = baseOverride || {
+    name: item.name || '',
+    note: item.note || '',
     brand: item.brand || '',
     model: item.model || '',
-    price: item.price === null || item.price === undefined ? '' : item.price,
-    tagIds: (item.tags || []).map((t) => t.id),
-    moreOpen: true,
+    price: item.price === null || item.price === undefined ? '' : String(item.price),
+    location_id: item.location_id || null,
+    tagIds: (item.tags || []).map((t) => String(t.id)),
   };
-  let moreOpen = true;
+  const saved = opts._state || null;
+  let cur = {
+    name: saved ? saved.name : base.name,
+    note: saved ? saved.note : base.note,
+    brand: saved ? saved.brand : base.brand,
+    model: saved ? saved.model : base.model,
+    price: saved ? saved.price : base.price,
+    location_id: saved ? saved.location_id : base.location_id,
+    tagIds: saved ? saved.tagIds.slice() : base.tagIds.slice(),
+    pendingTagText: initPendingTag,
+    moreOpen: saved ? !!saved.moreOpen : false,
+  };
+  let moreOpen = !!cur.moreOpen;
   let tagState = null;
+  const backToDetail = () => openItemDetail(item.id, { back });
   const snap = () => ({
     name: $('#d-name') ? $('#d-name').value : cur.name,
     note: $('#d-note') ? $('#d-note').value : cur.note,
@@ -1029,110 +1774,164 @@ function openDetailEdit(item) {
     model: $('#d-model') ? $('#d-model').value : cur.model,
     price: $('#d-price') ? $('#d-price').value : cur.price,
     location_id: cur.location_id,
-    tagIds: tagState ? tagState.get() : cur.tagIds,
-    moreOpen,
+    tagIds: tagState ? tagState.get().map(String) : cur.tagIds,
+    pendingTagText: $('.tag-new-input') ? $('.tag-new-input').value : cur.pendingTagText,
+    moreOpen: $('#d-more') ? $('#d-more').open : moreOpen,
+    scrollTop: $('#sheet-body') ? $('#sheet-body').scrollTop : scrollTop,
   });
-
-  openSheet(`
-    <h2>编辑「${esc(item.name)}」</h2>
-    <div class="field">
-      <label>名字</label>
-      <input type="text" id="d-name" value="${esc(cur.name)}" autocomplete="off">
-    </div>
-    <div class="field">
-      <label>放在哪（挪地方了就改这里）</label>
-      <button class="pick-row" id="d-pick-loc" type="button">
-        ${locThumb(locById(cur.location_id))}
-        <span class="pick-text">${cur.location_id ? esc(locById(cur.location_id)?.path || item.location_path) : '（先不定位置）'}</span>
-        <span class="arrow">›</span>
-      </button>
-    </div>
-    <details class="more" id="d-more" open>
-      <summary>更多信息（品牌 / 型号 / 价格 / 标签 / 备注）</summary>
+  const dirty = () => {
+    const s = snap();
+    return s.name.trim() !== base.name.trim() ||
+      s.note.trim() !== base.note.trim() ||
+      s.brand.trim() !== base.brand.trim() ||
+      s.model.trim() !== base.model.trim() ||
+      String(s.price).trim() !== base.price.trim() ||
+      String(s.location_id || '') !== String(base.location_id || '') ||
+      JSON.stringify([...s.tagIds].sort()) !== JSON.stringify([...base.tagIds].map(String).sort());
+  };
+  const reopen = (state) => {
+    openDetailEdit(item, { back, base, scrollTop: state.scrollTop, pendingTagText: state.pendingTagText, _state: state });
+  };
+  openSheet({
+    title: `编辑「${esc(item.name)}」`,
+    nested: true,
+    onDismiss: backToDetail,
+    guard: () => (dirty() ? '改了还没保存，确定放弃吗？' : ''),
+    scrollTop,
+    html: `
       <div class="field">
-        <label>品牌（可空）</label>
-        <input type="text" id="d-brand" value="${esc(cur.brand)}" autocomplete="off">
+        <label for="d-name">名字</label>
+        <input type="text" id="d-name" value="${esc(cur.name)}" autocomplete="off" maxlength="60">
       </div>
       <div class="field">
-        <label>型号（可空）</label>
-        <input type="text" id="d-model" value="${esc(cur.model)}" autocomplete="off">
+        <label for="d-pick-loc">放在哪（挪地方了就改这里）</label>
+        <button class="pick-row" id="d-pick-loc" type="button">
+          ${locThumb(locById(cur.location_id))}
+          <span class="pick-text">${cur.location_id ? esc((locById(cur.location_id) && locById(cur.location_id).path) || item.location_path) : '未定位置'}</span>
+          <span class="arrow">${icon('chevron-right', 20)}</span>
+        </button>
       </div>
-      <div class="field">
-        <label>价格（元，可空）</label>
-        <input type="text" id="d-price" inputmode="decimal" value="${esc(cur.price)}" autocomplete="off">
-      </div>
-      <div class="field">
-        <label>标签</label>
-        <div class="tag-picker" id="d-tags"></div>
-      </div>
-      <div class="field">
-        <label>备注</label>
-        <input type="text" id="d-note" value="${esc(cur.note || '')}" autocomplete="off">
-      </div>
-    </details>
-    <div class="row-btns">
-      <button class="btn btn-ghost" id="d-cancel">取消</button>
-      <button class="btn btn-primary" id="d-save">保存</button>
-    </div>`);
+      <details class="more" id="d-more" ${moreOpen ? 'open' : ''}>
+        <summary><span>更多信息（品牌 / 型号 / 价格 / 标签 / 备注）</span><span class="more-caret">${icon('chevron-down', 18)}</span></summary>
+        <div class="field">
+          <label for="d-brand">品牌（选填）</label>
+          <input type="text" id="d-brand" value="${esc(cur.brand)}" autocomplete="off" maxlength="60">
+        </div>
+        <div class="field">
+          <label for="d-model">型号（选填）</label>
+          <input type="text" id="d-model" value="${esc(cur.model)}" autocomplete="off" maxlength="60">
+        </div>
+        <div class="field">
+          <label for="d-price">价格（元，选填）</label>
+          <input type="text" id="d-price" inputmode="decimal" value="${esc(cur.price)}" autocomplete="off" maxlength="10">
+        </div>
+        <div class="field">
+          <label>标签</label>
+          <div class="tag-picker" id="d-tags" role="group" aria-label="标签"></div>
+        </div>
+        <div class="field">
+          <label for="d-note">备注（选填）</label>
+          <input type="text" id="d-note" value="${esc(cur.note || '')}" autocomplete="off" maxlength="1000">
+        </div>
+      </details>`,
+    foot: `
+      <button class="btn btn-ghost" id="d-cancel" type="button">取消</button>
+      <button class="btn btn-primary" id="d-save" type="button">保存</button>`,
+  });
   tagState = mountTagPicker($('#d-tags'), cur.tagIds || []);
+  if (initPendingTag) {
+    const ti = $('.tag-new-input');
+    if (ti) ti.value = initPendingTag;
+  }
   $('#d-more').addEventListener('toggle', () => { moreOpen = $('#d-more').open; });
-  $('#d-cancel').addEventListener('click', () => openItemDetail(item.id));
+  $('#d-cancel').addEventListener('click', () => {
+    if (dirty() && !confirm('改了还没保存，确定放弃吗？')) return;
+    sheetGuard = null;
+    backToDetail();
+  });
   $('#d-pick-loc').addEventListener('click', () => {
     const keep = snap();
     openLocationPicker({
       currentId: cur.location_id,
-      onPick: (id) => {
-        cur.location_id = id;
-        openDetailEdit({ ...item, ...keep, location_id: id, tags: allTags.filter((t) => keep.tagIds.includes(t.id)) });
-      },
-      onCancel: () => openDetailEdit({ ...item, ...keep, tags: allTags.filter((t) => keep.tagIds.includes(t.id)) }),
+      mode: 'pick',
+      allowEmpty: true,
+      onPick: (id) => { keep.location_id = id || null; reopen(keep); },
+      onDismiss: () => reopen(keep),
     });
   });
   $('#d-save').addEventListener('click', async (e) => {
-    try {
-      const now = snap();
-      e.target.disabled = true;
-      await api(`/api/items/${item.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          name: now.name.trim(),
-          note: now.note.trim(),
-          brand: now.brand.trim(),
-          model: now.model.trim(),
-          price: String(now.price).trim() === '' ? null : Number(now.price),
-          tags: tagState.get(),
-          location_id: cur.location_id ? Number(cur.location_id) : null,
-        }),
-      });
-      toast('保存好了');
-      await render();
-      openItemDetail(item.id);
-    } catch (err) {
-      e.target.disabled = false;
-      toast(err.message);
+    const root = $('#sheet-body');
+    clearFormErrors(root);
+    const nameInput = $('#d-name');
+    const now = snap();
+    if (!now.name.trim()) { setFieldError(nameInput, '名字不能空着'); return; }
+    const priceRaw = String(now.price).trim();
+    let price = null;
+    if (priceRaw !== '') {
+      const n = Number(priceRaw);
+      if (!Number.isFinite(n) || n < 0 || n > 9999999) {
+        setFieldError($('#d-price'), '价格填 0–9999999 之间的数字，比如 5999');
+        return;
+      }
+      price = n;
     }
+    await withBusy(e.currentTarget, '保存中…', async () => {
+      try {
+        await api(`/api/items/${item.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            name: now.name.trim(),
+            note: now.note.trim(),
+            brand: now.brand.trim(),
+            model: now.model.trim(),
+            price,
+            tags: tagState.get(),
+            location_id: now.location_id ? Number(now.location_id) : null,
+          }),
+        });
+        toast('保存好了');
+        await render();
+        openItemDetail(item.id, { back });
+      } catch (err) {
+        toastErr(err);
+      }
+    });
   });
 }
 
-// ---------- 家庭密码 ----------
+/* ---------------- 家庭密码 ---------------- */
 async function checkAuth() {
   const me = await api('/api/me');
   if (me.auth_required && !me.authed) {
     main.innerHTML = `
       <div class="login-box">
-        <div style="font-size:56px;">🔐</div>
+        <div class="login-icon" aria-hidden="true">${icon('lock', 30)}</div>
         <h2>输入家庭密码</h2>
-        <div class="field"><input type="text" id="pwd" placeholder="家庭密码" autocomplete="off"
-          style="text-align:center; -webkit-text-security: disc;"></div>
-        <button class="btn btn-primary" id="pwd-btn" style="width:100%;">进去</button>
+        <div class="field">
+          <label class="sr-only" for="pwd">家庭密码</label>
+          <input type="text" id="pwd" placeholder="家庭密码" autocomplete="off" aria-label="家庭密码"
+            style="text-align:center; -webkit-text-security: disc;">
+        </div>
+        <button class="btn btn-primary" id="pwd-btn" type="button" style="width:100%;">进去</button>
       </div>`;
-    $('#btn-add').style.display = 'none';
+    const addBtn = $('#btn-add');
+    if (addBtn) addBtn.style.display = 'none';
     const submit = async () => {
+      const btn = $('#pwd-btn');
+      if (!btn || btn.disabled) return;
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+      btn.textContent = '进去中…';
       try {
         await api('/api/login', { method: 'POST', body: JSON.stringify({ password: $('#pwd').value }) });
-        $('#btn-add').style.display = '';
-        render();
-      } catch (e) { toast(e.message); }
+        if (addBtn) addBtn.style.display = '';
+        render().catch(toastErr);
+      } catch (e) {
+        btn.disabled = false;
+        btn.removeAttribute('aria-busy');
+        btn.innerHTML = '进去';
+        toastErr(e);
+      }
     };
     $('#pwd-btn').addEventListener('click', submit);
     $('#pwd').addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
@@ -1141,18 +1940,31 @@ async function checkAuth() {
   return true;
 }
 
-// ---------- 启动 ----------
+/* ---------------- 启动 ---------------- */
 (async () => {
   try {
     if (!(await checkAuth())) return;
     const params = new URLSearchParams(location.search);
-    if (params.get('q')) $('#search').value = params.get('q');
-    if (params.get('tab')) currentTab = params.get('tab');
+    const tab = params.get('tab');
+    if (VALID_TABS.includes(tab)) currentTab = tab;
+    const q = params.get('q');
+    if (q) searchEl.value = q;
+    bindTabClicks();
+    $('#btn-add').addEventListener('click', () => openAdd());
     syncTabs();
-    $('#btn-add').style.display = (currentTab === 'trash' || currentTab === 'graph') ? 'none' : '';
+    updateAddBtn();
+    const wantAdd = location.hash === '#add';
+    updateUrl(false);
     await render();
-    if (location.hash === '#add') openAdd();
+    if (wantAdd) openAdd();
   } catch (e) {
-    main.innerHTML = `<div class="empty">连不上服务<br>${esc(e.message)}</div>`;
+    main.innerHTML = emptyHtml({
+      iconName: 'triangle-alert',
+      title: '连不上服务',
+      desc: esc(e.message || '请检查服务有没有启动'),
+      actions: `<button class="btn btn-primary" id="boot-retry" type="button">重试</button>`,
+    });
+    const retry = $('#boot-retry');
+    if (retry) retry.addEventListener('click', () => location.reload());
   }
 })();

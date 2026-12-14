@@ -130,10 +130,26 @@ function logEvent(type, itemId, { from = null, to = null, detail = null } = {}) 
 function seedDemo() {
   const count = db.prepare('SELECT COUNT(*) AS c FROM locations').get().c;
   if (count > 0) return;
-  const svgFile = (file, color, emoji) => {
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640">` +
+  // 占位图用 Lucide 线条图标（ISC 许可见 THIRD_PARTY_NOTICES.md），不用 emoji
+  const DEMO_ICON_PATHS = {
+    'door-open': '<path d="M13 4h3a2 2 0 0 1 2 2v14"/><path d="M2 20h3"/><path d="M13 20h9"/><path d="M10 12v.01"/><path d="M13 4.562v16.157a1 1 0 0 1-1.242.97L5 20V5.562a2 2 0 0 1 1.515-1.94l4-1A2 2 0 0 1 13 4.561Z"/>',
+    'sprout': '<path d="M7 20h10"/><path d="M10 20c5.5-2.5.8-6.4 3-10"/><path d="M9.5 9.4c1.1.8 1.8 2.2 2.3 3.7-2 .4-3.5.4-4.8-.3-1.2-.6-2.3-1.9-3-4.2 2.8-.5 4.4 0 5.5.8z"/><path d="M14.1 6a7 7 0 0 0-1.1 4c1.9-.1 3.3-.6 4.3-1.4 1-1 1.6-2.3 1.7-4.6-2.7.1-4 1-4.9 2z"/>',
+    'book-open': '<path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/>',
+    'bed-double': '<path d="M2 20v-8a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v8"/><path d="M4 10V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v4"/><path d="M12 4v6"/><path d="M2 18h20"/>',
+    'sofa': '<path d="M20 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v3"/><path d="M2 16a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5a2 2 0 0 0-4 0v1.5a.5.5 0 0 1-.5.5h-11a.5.5 0 0 1-.5-.5V11a2 2 0 0 0-4 0z"/><path d="M4 18v2"/><path d="M20 18v2"/><path d="M12 4v9"/>',
+    'key-round': '<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/>',
+    'drill': '<path d="M10 18a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H5a3 3 0 0 1-3-3 1 1 0 0 1 1-1z"/><path d="M13 10H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1l-.81 3.242a1 1 0 0 1-.97.758H8"/><path d="M14 4h3a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1h-3"/><path d="M18 6h4"/><path d="m5 10-2 8"/><path d="m7 18 2-8"/>',
+    'cable': '<path d="M17 21v-2a1 1 0 0 1-1-1v-1a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1a1 1 0 0 1-1 1"/><path d="M19 15V6.5a1 1 0 0 0-7 0v11a1 1 0 0 1-7 0V9"/><path d="M21 21v-2h-4"/><path d="M3 5h4V3"/><path d="M7 5a1 1 0 0 1 1 1v1a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a1 1 0 0 1 1-1V3"/>',
+    'book-marked': '<path d="M10 2v8l3-3 3 3V2"/><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20"/>',
+    'smartphone': '<rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/>',
+    'shirt': '<path d="M20.38 3.46 16 2a4 4 0 0 1-8 0L3.62 3.46a2 2 0 0 0-1.34 2.23l.58 3.47a1 1 0 0 0 .99.84H6v10c0 1.1.9 2 2 2h8a2 2 0 0 0 2-2V10h2.15a1 1 0 0 0 .99-.84l.58-3.47a2 2 0 0 0-1.34-2.23z"/>',
+  };
+  const svgFile = (file, color, iconName) => {
+    const inner = DEMO_ICON_PATHS[iconName] || '';
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640" viewBox="0 0 640 640">` +
       `<rect width="640" height="640" fill="${color}"/>` +
-      `<text x="320" y="360" font-size="240" text-anchor="middle">${emoji}</text></svg>`;
+      `<g transform="translate(200 200) scale(10)" color="#475569" fill="none" stroke="#475569" ` +
+      `stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${inner}</g></svg>`;
     fs.writeFileSync(path.join(PHOTO_DIR, file), svg);
   };
   const insLoc = db.prepare('INSERT INTO locations (name, parent_id) VALUES (?, ?)');
@@ -146,38 +162,38 @@ function seedDemo() {
 
   // 位置照片（演示用 SVG 占位图）+ 备注
   const locPhotos = [
-    [xuanguan, '🚪', '#dbeafe', '进门左手边'],
-    [yangtai, '🪴', '#dcfce7', '洗衣机旁边'],
-    [shufang, '📚', '#fef3c7', '靠窗那组柜子'],
-    [woshi, '🛏️', '#fce7f3', ''],
-    [keting, '🛋️', '#ede9fe', ''],
+    [xuanguan, 'door-open', '#dbeafe', '进门左手边'],
+    [yangtai, 'sprout', '#dcfce7', '洗衣机旁边'],
+    [shufang, 'book-open', '#fef3c7', '靠窗那组柜子'],
+    [woshi, 'bed-double', '#fce7f3', ''],
+    [keting, 'sofa', '#ede9fe', ''],
   ];
   const updLoc = db.prepare('UPDATE locations SET photo = ?, note = ? WHERE id = ?');
-  locPhotos.forEach(([id, emoji, color, note], i) => {
+  locPhotos.forEach(([id, iconName, color, note], i) => {
     const file = `demo-loc-${i + 1}.svg`;
-    svgFile(file, color, emoji);
+    svgFile(file, color, iconName);
     updLoc.run(file, note, id);
   });
 
-  // [名字, 位置, emoji, 颜色, 备注, 品牌, 型号, 价格, 标签, 几天前确认]
+  // [名字, 位置, 图标, 颜色, 备注, 品牌, 型号, 价格, 标签, 几天前确认]
   const demoItems = [
-    ['备用钥匙', xuanguanDrawer, '🔑', '#f59e0b', '大门和车钥匙各一把', '', '', null, ['钥匙'], 2],
-    ['电钻', yangtaiCabinet, '🛠️', '#3b82f6', '电池和钻头在同一个盒子里', '博世', 'GSB 120', 399, ['工具'], 200],
-    ['充电线一盒', deskDrawer, '🔌', '#10b981', 'Type-C 和 Lightning 都有', '', '', null, ['数码', '线材'], 10],
-    ['护照', wardrobeBox, '🛂', '#8b5cf6', '全家三本放一起', '', '', null, ['证件'], 30],
-    ['换季被子', wardrobeBox, '🛏️', '#ec4899', '', '', '', null, ['冬衣', '床品'], 300],
-    ['说明书文件夹', tvCabinet, '📁', '#f97316', '家电说明书都在这', '', '', null, ['说明书'], 5],
-    ['华为手机', deskDrawer, '📱', '#0ea5e9', '主手机，保修到明年', '华为', 'Mate 60', 5999, ['手机', '数码'], 1],
-    ['羽绒服', wardrobeBox, '🧥', '#f43f5e', '去年冬天买的', '波司登', 'B8014', 899, ['冬衣'], 320],
+    ['备用钥匙', xuanguanDrawer, 'key-round', '#fef3c7', '大门和车钥匙各一把', '', '', null, ['钥匙'], 2],
+    ['电钻', yangtaiCabinet, 'drill', '#dbeafe', '电池和钻头在同一个盒子里', '博世', 'GSB 120', 399, ['工具'], 200],
+    ['充电线一盒', deskDrawer, 'cable', '#dcfce7', 'Type-C 和 Lightning 都有', '', '', null, ['数码', '线材'], 10],
+    ['护照', wardrobeBox, 'book-marked', '#ede9fe', '全家三本放一起', '', '', null, ['证件'], 30],
+    ['换季被子', wardrobeBox, 'bed-double', '#fce7f3', '', '', '', null, ['冬衣', '床品'], 300],
+    ['说明书文件夹', tvCabinet, 'book-open', '#ffedd5', '家电说明书都在这', '', '', null, ['说明书'], 5],
+    ['华为手机', deskDrawer, 'smartphone', '#e0f2fe', '主手机，保修到明年', '华为', 'Mate 60', 5999, ['手机', '数码'], 1],
+    ['羽绒服', wardrobeBox, 'shirt', '#ffe4e6', '去年冬天买的', '波司登', 'B8014', 899, ['冬衣'], 320],
   ];
   const insItem = db.prepare(
     `INSERT INTO items (name, note, location_id, photo, brand, model, price, last_confirmed_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now','localtime', ?))`
   );
   const ids = {};
-  demoItems.forEach(([name, locId, emoji, color, note, brand, model, price, tags, daysAgo], i) => {
+  demoItems.forEach(([name, locId, iconName, color, note, brand, model, price, tags, daysAgo], i) => {
     const file = `demo-${i + 1}.svg`;
-    svgFile(file, color, emoji);
+    svgFile(file, color, iconName);
     const info = insItem.run(
       name, note, locId, file, brand || null, model || null, price,
       `-${daysAgo} days`
