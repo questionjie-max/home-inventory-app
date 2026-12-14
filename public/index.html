@@ -121,6 +121,44 @@
     text-decoration: underline; font-family: inherit; margin: 0 10px;
   }
   .login-box { max-width: 400px; margin: 80px auto; padding: 24px; text-align: center; }
+  /* v0.2 位置：卡片、缩略图、选择器 */
+  .loc-card { background: #fff; border-radius: 16px; margin-bottom: 12px; overflow: hidden;
+    box-shadow: 0 1px 4px rgba(0,0,0,.06); }
+  .loc-head { display: flex; align-items: center; gap: 6px; padding: 12px; }
+  .loc-main { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0;
+    background: none; border: none; padding: 0; cursor: pointer; font-family: inherit; text-align: left; }
+  .loc-text { display: flex; flex-direction: column; min-width: 0; }
+  .loc-name { font-size: 17px; font-weight: 600; color: #1a1a1a; }
+  .loc-sub { font-size: 13px; color: #888; margin-top: 3px; }
+  .loc-thumb { width: 56px; height: 56px; border-radius: 12px; object-fit: cover; flex: 0 0 auto;
+    background: #eef1f5; display: flex; align-items: center; justify-content: center; font-size: 26px; }
+  .loc-child { display: flex; align-items: center; gap: 6px; padding: 10px 12px 10px 24px;
+    border-top: 1px solid #f0f2f5; }
+  .loc-child .loc-thumb { width: 44px; height: 44px; border-radius: 10px; font-size: 20px; }
+  .loc-child .loc-name { font-size: 16px; }
+  .loc-foot { border-top: 1px solid #f0f2f5; padding: 8px 12px; }
+  .loc-add-child { width: 100%; padding: 10px; border: none; background: none; color: #2563eb;
+    font-size: 15px; font-family: inherit; cursor: pointer; text-align: left; padding-left: 36px; }
+  .icon-btn { background: #eef1f5; border: none; border-radius: 10px; padding: 9px 11px;
+    font-size: 15px; cursor: pointer; font-family: inherit; flex: 0 0 auto; }
+  .link-btn { background: none; border: none; color: #2563eb; font-size: 14px; cursor: pointer;
+    font-family: inherit; padding: 0 4px; text-decoration: underline; }
+  /* 位置选择器 */
+  .pick-list { max-height: 56vh; overflow-y: auto; margin: 0 -4px 12px; padding: 0 4px; }
+  .pick-item { display: flex; align-items: center; gap: 12px; width: 100%; padding: 8px 10px;
+    background: #fff; border: 1px solid #e8eaed; border-radius: 12px; margin-bottom: 8px;
+    font-family: inherit; font-size: 16px; color: #1a1a1a; cursor: pointer; text-align: left; }
+  .pick-item.child { margin-left: 22px; width: calc(100% - 22px); }
+  .pick-item .loc-thumb { width: 40px; height: 40px; font-size: 18px; border-radius: 9px; }
+  .pick-item .tick { margin-left: auto; color: #2563eb; font-weight: 700; }
+  .pick-sub { margin: -2px 0 10px 22px; }
+  .pick-sub .btn { padding: 8px 12px; font-size: 14px; flex: none; }
+  .pick-row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px 12px;
+    background: #fff; border: 2px solid #dbe2ea; border-radius: 14px; font-family: inherit;
+    font-size: 17px; color: #1a1a1a; cursor: pointer; text-align: left; }
+  .pick-row .loc-thumb { width: 48px; height: 48px; font-size: 22px; }
+  .pick-row .pick-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pick-row .arrow { color: #ccc; font-size: 20px; }
 </style>
 </head>
 <body>
