@@ -504,3 +504,65 @@ home_regress.py（首页/搜索/回收站/深链/触控/无溢出）→ 全过
 
 - 房间少时单栏/双栏下方留白较多。
 - 选中房间状态不跨刷新持久化。
+
+---
+
+## 第 15 块：「使用中 / 取出 / 放回」闭环（2026-12-15）
+
+状态：**完成**
+
+### 改动
+
+- `server.js`：`items` 加 `taken_out_at`（`ensureColumn` 幂等迁移）；`itemView` 输出；`status=taken_out` 按取出时间倒序；`found(keep/move)` 与 `return` 清空 `taken_out_at`，`found(take_out)` 写入；事件与 `last_confirmed_at` 保持原语义。API 路径/参数/返回兼容。
+- `public/app.js`：详情页按状态给按钮——已定位「还在原处」+「使用 / 存在别处」；未定位「选个位置放好」+「使用」；已取出「放回去」。新增 `openReturnSheet()`（放回原位 / 放到别处，或未定位时选位置放回，支持从首页直接打开）与 `doReturn()`；首页默认态在三个入口下渲染「使用中 N」区（`homeInUseHtml`），拉 `/api/items?status=taken_out`，每行「放回」，无取出物品不占位。
+- `public/index.html`：新增 `.inuse*`、`.detail-actions` 样式。
+- 文档/截图：README、REPORT、LEDGER 更新；新增 `screenshots/12-home-in-use.png`，重出 `04-detail.png`。
+
+### 证据
+
+```
+e2e_new.py（390×844，独立演示库）→ 54 PASS / 0 FAIL
+picker_new.py → 49 PASS / 0 FAIL
+home_new.py / home_new2.py / home_regress.py → 全过
+auth_flow.py：使用 → 详情「放回去」→ 首页「使用中」+ 原位置 → 放回原位 → 使用中清空；无 pageerror
+截图：12-home-in-use.png、04-detail.png 人工检查正常
+```
+
+### 未验证 / 已知
+
+- 使用中列表不分页；没有到期提醒；没有领取人字段（事件有操作人）。
+- 使用中物品不提供「存在别处」，需先放回再换位置。
+- 旧数据无 `taken_out_at` 时排序退回 `updated_at`。
+
+---
+
+## 第 16 块：家庭账号、创建你的家与成员权限（2026-12-15）
+
+状态：**完成**
+
+### 改动
+
+- `server.js`：新增 `settings / users / sessions` 表与 `events.user_id`；scrypt 加盐密码 + 常量时间比较；sha256 会话 token、HttpOnly/SameSite=Lax 一年 cookie `home_inv_session`；登录限流（成员+IP 5 次错锁 30 秒）；`AsyncLocalStorage` 记录操作人并带进事件。
+- 公开入口：`GET /api/me`、`GET /api/auth/members`、`POST /api/setup`（仅零成员，`APP_PASSWORD` 只在此作为门槛）、`POST /api/login`、`POST /api/logout`；其余 `/api/*` 与 `/photos/*` 要求登录。成员管理 `GET/POST /api/users`、`PATCH /api/users/:id`（仅管理员；重名 409、密码 4–6 位数字、至少保留一位启用管理员、改密/停用清会话）。
+- 权限：所有成员可看/搜、记一件（不带标签）、keep/move/take_out/return；「可改物品信息」管编辑/标签/关联/回收站恢复与软删；「可管理位置」管位置增改删；管理员独有成员管理、导出、彻底删除。服务端 403 强制 + 前端隐藏无权入口。
+- `public/app.js` / `public/index.html`：`initAuth()` 启动判断；「创建你的家」两步引导（家名/管理员/密码/提示/可选成员）；「谁在用？」成员选择 → 密码页（提示语、内联错误）；顶部头像/名字 → 账号弹层（切换成员、退出、家庭成员）；家庭成员列表与成员表单（权限勾选、启用开关、自助保护）；登录/建家页隐藏导航与 FAB。
+- 文档：README、REPORT、LEDGER、`docker-compose.yml` 同步（APP_PASSWORD 仅为首次建家门槛）。
+
+### 证据
+
+```
+auth_api.py（HTTP cookie，含 APP_PASSWORD 门槛/权限/停用/重置/限流/事件操作人）→ PASS
+auth_flow.py（390×844 建家 → 成员管理 → 切换登录 → 权限 → 使用/放回）→ PASS，无 pageerror
+auth_320.py（320×844 建家/登录/成员表单/详情/使用中/账号/成员管理无横向溢出）→ PASS
+roles_ui.py（无权限与仅编辑权限的界面门禁、切换成员）→ PASS
+回归：e2e_new 54 PASS、picker_new 49 PASS、locations_finder 48 PASS、home_new/home_new2/home_regress/empty_picker 全过
+截图：13-setup.png、14-members.png、15-login.png、09-more.png 更新，人工检查 390 宽正常
+```
+
+### 未验证 / 已知
+
+- 只做「改物品信息 / 管理位置」两项权限；未拆分“可存放不可取用”。
+- 非管理员改密码需管理员重置；无找回流程、无“退出所有设备”。
+- 4–6 位数字密码只适合家庭局域网；不暴露公网。
+- 未设 `APP_PASSWORD` 时首位访问者即管理员（初始竞态）。
+- 导出 ZIP 含密码哈希与会话，需提醒管理员保管。

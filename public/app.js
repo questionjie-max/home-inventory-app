@@ -13,6 +13,17 @@ let graphCtl = null;
 let graphView = 'links'; // links = 物品与物品；storage = 存放空间与物品
 let locBrowseRoomId = null; // 存放位置页当前展开的房间
 
+// 账号 / 权限
+let me = null;             // 当前登录成员（publicUser）
+let authInfo = null;       // /api/me 最近一次结果
+let homeName = '我的家';
+let authScreen = false;    // 正在显示登录/建家页面
+let appBound = false;      // 页签和 FAB 只绑定一次
+
+function isAdmin() { return !!(me && me.is_admin); }
+function canEditItems() { return !!(me && me.can_edit_items); }
+function canManageLocations() { return !!(me && me.can_manage_locations); }
+
 // 弹层 / 历史 / 请求状态
 let sheetOpen = false;
 let sheetGuard = null;      // 返回需要确认时返回提示文案
@@ -48,8 +59,13 @@ async function api(path, options = {}) {
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (res.status >= 500) throw new Error(data.error || '服务器出错了，稍后再试');
-    throw new Error(data.error || '出错了，再试一次');
+    const err = new Error(res.status >= 500 ? (data.error || '服务器出错了，稍后再试') : (data.error || '出错了，再试一次'));
+    err.status = res.status;
+    err.data = data;
+    if (res.status === 401 && !path.startsWith('/api/login') && !path.startsWith('/api/setup') && path !== '/api/me') {
+      handleSessionLost();
+    }
+    throw err;
   }
   return data;
 }
@@ -520,7 +536,7 @@ function openLocationPicker({ currentId, mode = 'pick', allowEmpty = true, onPic
           <span class="finder-text"><span>整个房间</span><span class="finder-sub">不细分到柜子 / 抽屉</span></span>
           ${tick(room.id)}
         </button>
-        <button class="finder-action" type="button" data-add-child="${room.id}">${icon('plus', 16)}加柜子 / 抽屉</button>
+        ${canManageLocations() ? `<button class="finder-action" type="button" data-add-child="${room.id}">${icon('plus', 16)}加柜子 / 抽屉</button>` : ''}
       </div>`;
   };
 
@@ -542,7 +558,9 @@ function openLocationPicker({ currentId, mode = 'pick', allowEmpty = true, onPic
     : emptyHtml({
         iconName: 'door-open',
         title: '还没有位置',
-        desc: '先建一个房间，比如「卧室」「阳台」，以后东西就能按房间找了。',
+        desc: canManageLocations()
+          ? '先建一个房间，比如「卧室」「阳台」，以后东西就能按房间找了。'
+          : '请管理员先建一个房间，比如「卧室」「阳台」。',
       }) + (allowEmpty ? emptyPick : '');
 
   openSheet({
@@ -552,12 +570,14 @@ function openLocationPicker({ currentId, mode = 'pick', allowEmpty = true, onPic
     onDismiss: onDismiss || null,
     html: body,
     bodyClass: rooms.length ? 'picker-body' : '',
-    foot: `
-      <button class="btn btn-ghost" id="pick-cancel" type="button">取消</button>
-      <button class="btn btn-outline" id="pick-new-room" type="button">${icon('plus', 16)}新房间</button>`,
+    foot: canManageLocations()
+      ? `<button class="btn btn-ghost" id="pick-cancel" type="button">取消</button>
+      <button class="btn btn-outline" id="pick-new-room" type="button">${icon('plus', 16)}新房间</button>`
+      : `<button class="btn btn-ghost" id="pick-cancel" type="button">取消</button>`,
   });
   $('#pick-cancel').addEventListener('click', attemptSheetDismiss);
-  $('#pick-new-room').addEventListener('click', () => {
+  const pickNewRoom = $('#pick-new-room');
+  if (pickNewRoom) pickNewRoom.addEventListener('click', () => {
     openLocationForm({
       parentId: null,
       nested: true,
@@ -613,7 +633,7 @@ function openLocationPicker({ currentId, mode = 'pick', allowEmpty = true, onPic
         return;
       }
       const addEl = e.target.closest('[data-add-child]');
-      if (addEl) {
+      if (addEl && canManageLocations()) {
         openLocationForm({
           parentId: Number(addEl.dataset.addChild),
           nested: true,
@@ -671,6 +691,31 @@ function homeActionsHtml() {
   </div>`;
 }
 
+function homeInUseHtml(items) {
+  if (!items.length) return '';
+  return `<section class="inuse" aria-labelledby="inuse-title">
+    <div class="inuse-head">
+      <h2 class="inuse-title" id="inuse-title">${icon('hand', 16)}使用中<span class="inuse-count">${items.length}</span></h2>
+      <span class="inuse-hint">用完记得放回去</span>
+    </div>
+    <div class="inuse-list">
+      ${items.map((it) => `
+        <div class="inuse-row">
+          <button class="inuse-main" type="button" data-item="${it.id}" aria-label="查看「${esc(it.name)}」">
+            ${it.photo_url
+              ? `<img class="inuse-thumb" src="${it.photo_url}" alt="" loading="lazy" decoding="async">`
+              : `<span class="inuse-thumb ph" aria-hidden="true">${icon('package', 20)}</span>`}
+            <span class="inuse-text">
+              <span class="inuse-name">${esc(it.name)}</span>
+              <span class="inuse-loc">${it.location_path ? '原位置：' + esc(it.location_path) : '还没有定位置'}</span>
+            </span>
+          </button>
+          <button class="inuse-return" type="button" data-return-item="${it.id}" aria-label="放回「${esc(it.name)}」">${icon('rotate-ccw', 16)}放回</button>
+        </div>`).join('')}
+    </div>
+  </section>`;
+}
+
 async function renderItems(token = ++renderSeq) {
   searchEl.placeholder = currentTab === 'trash' ? '在回收站里搜…' : '找东西它在哪？';
   const q = searchEl.value.trim();
@@ -678,8 +723,11 @@ async function renderItems(token = ++renderSeq) {
   if (q && currentTab === 'items') activeFilter = null;
   const filter = q ? null : activeFilter;
   if (currentTab === 'items' && !q && !filter) {
-    main.innerHTML = homeActionsHtml();
-    bindListEvents([]);
+    let inUse = [];
+    try { inUse = await api('/api/items?status=taken_out'); } catch (e) { inUse = []; }
+    if (token !== renderSeq) return;
+    main.innerHTML = homeActionsHtml() + homeInUseHtml(inUse);
+    bindListEvents(inUse);
     updateAddBtn();
     return;
   }
@@ -750,7 +798,7 @@ async function renderItems(token = ++renderSeq) {
   main.innerHTML = head + '<div class="grid">' +
     items.map((it) => `
       <button class="card" type="button" data-item="${it.id}">
-        ${it.status === 'taken_out' ? '<span class="card-badge">已拿出</span>' : (!it.location_id ? '<span class="card-badge unloc">未定位置</span>' : '')}
+        ${it.status === 'taken_out' ? '<span class="card-badge">使用中</span>' : (!it.location_id ? '<span class="card-badge unloc">未定位置</span>' : '')}
         ${it.photo_url
           ? `<img src="${it.photo_url}" alt="" loading="lazy" decoding="async">`
           : `<div class="no-photo" aria-hidden="true">${icon('package', 44)}</div>`}
@@ -769,6 +817,11 @@ function bindListEvents(items) {
   const tokens = main.querySelectorAll('[data-item]');
   tokens.forEach((el) => el.addEventListener('click', () => {
     openItemDetail(Number(el.dataset.item), { back: null });
+  }));
+  main.querySelectorAll('[data-return-item]').forEach((el) => el.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const item = items.find((x) => String(x.id) === String(el.dataset.returnItem));
+    if (item) openReturnSheet(item, { fromHome: true });
   }));
   const on = (sel, ev, fn) => { const el = main.querySelector(sel); if (el) el.addEventListener(ev, fn); };
   on('#home-add', 'click', () => openAdd());
@@ -797,16 +850,23 @@ function renderLocations() {
     main.innerHTML = emptyHtml({
       iconName: 'door-open',
       title: '还没有位置',
-      desc: '先建一个房间，比如「卧室」「阳台」，以后东西就能按房间找了。',
-      actions: `<button class="btn btn-primary" id="empty-add-room" type="button">${icon('plus', 18)}建一个房间</button>`,
+      desc: canManageLocations()
+        ? '先建一个房间，比如「卧室」「阳台」，以后东西就能按房间找了。'
+        : '请管理员先建一个房间，比如「卧室」「阳台」。',
+      actions: canManageLocations()
+        ? `<button class="btn btn-primary" id="empty-add-room" type="button">${icon('plus', 18)}建一个房间</button>`
+        : '',
     });
-    $('#empty-add-room').addEventListener('click', () => openLocationForm({ parentId: null, onDone: afterNewRoom }));
+    const emptyAdd = $('#empty-add-room');
+    if (emptyAdd) emptyAdd.addEventListener('click', () => openLocationForm({ parentId: null, onDone: afterNewRoom }));
     return;
   }
   if (locBrowseRoomId != null && !rooms.some((r) => String(r.id) === String(locBrowseRoomId))) locBrowseRoomId = null;
   main.classList.add('loc-tab-main');
   const selectedRoom = locBrowseRoomId == null ? null : rooms.find((r) => String(r.id) === String(locBrowseRoomId));
-  const editBtn = (loc) => `<button class="loc-edit-btn" type="button" data-edit-loc="${loc.id}" title="编辑位置「${esc(loc.name)}」" aria-label="编辑位置「${esc(loc.name)}」">${icon('pencil', 16)}</button>`;
+  const editBtn = (loc) => canManageLocations()
+    ? `<button class="loc-edit-btn" type="button" data-edit-loc="${loc.id}" title="编辑位置「${esc(loc.name)}」" aria-label="编辑位置「${esc(loc.name)}」">${icon('pencil', 16)}</button>`
+    : '';
   const pickLoc = (id) => {
     const loc = locById(id);
     if (!loc) return;
@@ -846,7 +906,7 @@ function renderLocations() {
           <span class="finder-text"><span>整个房间</span><span class="finder-sub">看全部 ${room.item_count} 件${room.note ? ' · ' + esc(room.note) : ''}</span></span>
           <span class="finder-chev" aria-hidden="true">${icon('chevron-right', 16)}</span>
         </button>
-        <button class="finder-action" type="button" data-add-child="${room.id}">${icon('plus', 16)}加柜子 / 抽屉</button>
+        ${canManageLocations() ? `<button class="finder-action" type="button" data-add-child="${room.id}">${icon('plus', 16)}加柜子 / 抽屉</button>` : ''}
       </div>`;
   };
 
@@ -857,7 +917,7 @@ function renderLocations() {
           <div class="finder-list">
             ${rooms.map(roomRow).join('')}
           </div>
-          <button class="finder-action" id="add-room" type="button">${icon('plus', 16)}新房间</button>
+          ${canManageLocations() ? `<button class="finder-action" id="add-room" type="button">${icon('plus', 16)}新房间</button>` : ''}
         </div>
         <div class="finder-col finder-right" id="loc-right" role="region" aria-label="房间里的位置"${selectedRoom ? '' : ' hidden'}>
           ${selectedRoom ? rightHtml(selectedRoom) : ''}
@@ -869,7 +929,7 @@ function renderLocations() {
   const leftCol = browser.querySelector('.finder-left');
   leftCol.addEventListener('click', (e) => {
     const addBtn = e.target.closest('#add-room');
-    if (addBtn) {
+    if (addBtn && canManageLocations()) {
       openLocationForm({ parentId: null, onDone: afterNewRoom });
       return;
     }
@@ -900,13 +960,13 @@ function renderLocations() {
     const locEl = e.target.closest('[data-loc]');
     if (locEl) { pickLoc(locEl.dataset.loc); return; }
     const editEl = e.target.closest('[data-edit-loc]');
-    if (editEl) {
+    if (editEl && canManageLocations()) {
       const loc = locById(editEl.dataset.editLoc);
       if (loc) openLocationForm({ location: loc });
       return;
     }
     const addEl = e.target.closest('[data-add-child]');
-    if (addEl) openLocationForm({ parentId: Number(addEl.dataset.addChild) });
+    if (addEl && canManageLocations()) openLocationForm({ parentId: Number(addEl.dataset.addChild) });
   });
 }
 
@@ -923,19 +983,26 @@ async function renderMore(token = ++renderSeq) {
         <span class="more-text"><b>关系图</b><span>看物品和位置怎么连在一起</span></span>
         <span class="more-chev">${icon('chevron-right', 18)}</span>
       </button>
+      ${isAdmin() ? `<button class="more-row" type="button" id="more-members">
+        <span class="more-ic">${icon('house', 22)}</span>
+        <span class="more-text"><b>家庭成员</b><span>添加成员，设置密码和使用权限</span></span>
+        <span class="more-chev">${icon('chevron-right', 18)}</span>
+      </button>` : ''}
       <button class="more-row" type="button" id="more-trash">
         <span class="more-ic">${icon('trash-2', 22)}</span>
         <span class="more-text"><b>回收站</b><span>删掉的东西可恢复${trashCount != null ? ` · ${trashCount} 件` : ''}</span></span>
         <span class="more-chev">${icon('chevron-right', 18)}</span>
       </button>
-      <a class="more-row" href="/api/export">
+      ${isAdmin() ? `<a class="more-row" href="/api/export">
         <span class="more-ic">${icon('download', 22)}</span>
         <span class="more-text"><b>导出备份（ZIP）</b><span>下载数据库与全部照片</span></span>
         <span class="more-chev">${icon('chevron-right', 18)}</span>
-      </a>
+      </a>` : ''}
     </div>`;
   $('#more-graph').addEventListener('click', () => switchTab('graph'));
   $('#more-trash').addEventListener('click', () => switchTab('trash'));
+  const moreMembers = $('#more-members');
+  if (moreMembers) moreMembers.addEventListener('click', () => openMembersSheet());
 }
 
 /* ---------------- 图谱页 ---------------- */
@@ -1041,7 +1108,7 @@ async function renderGraphPage(view = graphView, showAll = false, token = ++rend
         <div class="graph-legend">
           <span><i class="dot item"></i>物品</span>
           ${isLinks ? '' : '<span><i class="dot room"></i>房间</span><span><i class="dot sub"></i>柜子</span>'}
-          ${hasOut ? '<span><i class="dot out"></i>已拿出</span>' : ''}
+          ${hasOut ? '<span><i class="dot out"></i>使用中</span>' : ''}
         </div>
         <div class="graph-note" id="graph-note">加载中…</div>
       </div>`;
@@ -1072,7 +1139,7 @@ async function renderGraphPage(view = graphView, showAll = false, token = ++rend
 
 /* ---------------- 统计页 ---------------- */
 const EVENT_LABEL = {
-  created: '记下了', moved: '换了位置', found: '找到了', taken_out: '拿出来了',
+  created: '记下了', moved: '换了位置', found: '找到了', taken_out: '开始使用',
   returned: '放回去了', updated: '改了信息', deleted: '移到回收站', restored: '恢复了',
 };
 const EVENT_ICON = {
@@ -1099,7 +1166,7 @@ function eventText(e) {
   const label = EVENT_LABEL[e.type] || e.type;
   if (e.type === 'moved') return `${name}：${e.from_path || '未定位置'} → ${e.to_path || '未定位置'}`;
   if (e.type === 'returned') return `${name}：放回 ${e.to_path || '原位'}`;
-  if (e.type === 'taken_out') return `${name}：从 ${e.from_path || '原位置'} 拿出`;
+  if (e.type === 'taken_out') return `${name}：从 ${e.from_path || '原位置'} 拿出，标记使用中`;
   if (e.type === 'created') return `${name}：记在 ${e.to_path || '未定位置'}`;
   return `${name}：${label}`;
 }
@@ -1132,7 +1199,7 @@ async function renderStats(token = ++renderSeq) {
       ${tile(s.item_count, '物品', 'package')}
       ${tile(s.location_count, '位置', 'map-pin')}
       ${tile(s.tag_count, '标签', 'tags')}
-      ${tile(s.taken_out, '已拿出', 'hand', s.taken_out > 0)}
+      ${tile(s.taken_out, '使用中', 'hand', s.taken_out > 0)}
       ${tile(s.unlocated, '未定位置', 'map-pin-off', s.unlocated > 0)}
       <div class="stat-tile stat-price">
         <span class="stat-ic" aria-hidden="true">${icon('wallet', 20)}</span>
@@ -1201,7 +1268,7 @@ function renderTags() {
           <span class="tag-name">${esc(t.name)}</span>
           <span class="count">${t.item_count} 件</span>
         </button>
-        <button class="tag-del" type="button" data-del-tag="${t.id}" data-name="${esc(t.name)}" title="删除标签「${esc(t.name)}」" aria-label="删除标签「${esc(t.name)}」">${icon('trash-2', 18)}</button>
+        ${canEditItems() ? `<button class="tag-del" type="button" data-del-tag="${t.id}" data-name="${esc(t.name)}" title="删除标签「${esc(t.name)}」" aria-label="删除标签「${esc(t.name)}」">${icon('trash-2', 18)}</button>` : ''}
       </div>`).join('');
   main.querySelectorAll('[data-tag]').forEach((el) => el.addEventListener('click', () => {
     const tag = allTags.find((t) => String(t.id) === el.dataset.tag);
@@ -1441,8 +1508,10 @@ function openAdd(init = {}) {
           <span class="pick-text">${locId ? esc(locById(locId).path) : '选择位置（也可以先不定）'}</span>
           <span class="arrow">${icon('chevron-right', 20)}</span>
         </button>
-        ${!locations.length ? `<div class="inline-hint">还没有位置，先建一个房间（比如卧室）
-          <button class="link-btn" id="add-new-room" type="button">${icon('plus', 14)}新建房间</button></div>` : ''}
+        ${!locations.length ? (canManageLocations()
+          ? `<div class="inline-hint">还没有位置，先建一个房间（比如卧室）
+          <button class="link-btn" id="add-new-room" type="button">${icon('plus', 14)}新建房间</button></div>`
+          : `<div class="inline-hint">还没有位置，请管理员先建一个房间</div>`) : ''}
       </div>
       <details class="more" id="more-box" ${moreOpen ? 'open' : ''}>
         <summary><span>更多信息（品牌 / 型号 / 价格 / 标签 / 备注）</span><span class="more-caret">${icon('chevron-down', 18)}</span></summary>
@@ -1458,10 +1527,10 @@ function openAdd(init = {}) {
           <label for="item-price">价格（元，选填）</label>
           <input type="text" id="item-price" inputmode="decimal" value="${esc(init.price ?? '')}" placeholder="比如：5999" autocomplete="off" maxlength="10">
         </div>
-        <div class="field">
+        ${canEditItems() ? `<div class="field">
           <label>标签</label>
           <div class="tag-picker" id="add-tags" role="group" aria-label="标签"></div>
-        </div>
+        </div>` : ''}
         <div class="field">
           <label for="item-note">备注（选填）</label>
           <input type="text" id="item-note" value="${esc(init.note || '')}" placeholder="比如：和电池放一起" autocomplete="off" maxlength="1000">
@@ -1473,7 +1542,8 @@ function openAdd(init = {}) {
   });
 
   photoState = bindPhotoPicker(photoDataUrl, null);
-  tagState = mountTagPicker($('#add-tags'), init.tagIds || []);
+  const addTagsEl = $('#add-tags');
+  tagState = addTagsEl ? mountTagPicker(addTagsEl, init.tagIds || []) : { get: () => [] };
   if (init.pendingTagText) {
     const ti = $('.tag-new-input');
     if (ti) ti.value = init.pendingTagText;
@@ -1585,12 +1655,12 @@ async function openItemDetail(id, opts = {}) {
 
 function statusBadge(item) {
   if (item.deleted_at) return '';
-  if (item.status === 'taken_out') return `<span class="badge badge-out">${icon('hand', 13)}已拿出</span>`;
+  if (item.status === 'taken_out') return `<span class="badge badge-out">${icon('hand', 13)}使用中</span>`;
   if (!item.location_id) return `<span class="badge badge-unlocated">未定位置</span>`;
   return '';
 }
 
-function linkListHtml(list) {
+function linkListHtml(list, canUnlink = canEditItems()) {
   return list.map((l) => `
     <div class="link-item">
       <button class="link-open" type="button" data-open-item="${l.id}">
@@ -1602,7 +1672,7 @@ function linkListHtml(list) {
           <span class="loc-sub">${esc(l.location_path)}</span>
         </span>
       </button>
-      <button class="link-x" type="button" data-unlink="${l.id}" data-name="${esc(l.name)}" title="取消关联「${esc(l.name)}」" aria-label="取消关联「${esc(l.name)}」">${icon('unlink', 18)}</button>
+      ${canUnlink ? `<button class="link-x" type="button" data-unlink="${l.id}" data-name="${esc(l.name)}" title="取消关联「${esc(l.name)}」" aria-label="取消关联「${esc(l.name)}」">${icon('unlink', 18)}</button>` : ''}
     </div>`).join('');
 }
 
@@ -1620,11 +1690,11 @@ function openDetailView(item, { back = null } = {}) {
         </div>
         <div class="detail-confirm">恢复后会回到这个位置。</div>
         ${item.tags.length ? `<div class="chip-row">${item.tags.map((t) => `<span class="tag-chip on">#${esc(t.name)}</span>`).join('')}</div>` : ''}`,
-      foot: `
-        <button class="btn btn-danger" id="d-purge" type="button">${icon('trash-2', 18)}彻底删除</button>
-        <button class="btn btn-primary" id="d-restore" type="button">${icon('archive-restore', 18)}恢复</button>`,
+      foot: `${isAdmin() ? `<button class="btn btn-danger" id="d-purge" type="button">${icon('trash-2', 18)}彻底删除</button>` : ''}
+        ${canEditItems() ? `<button class="btn btn-primary" id="d-restore" type="button">${icon('archive-restore', 18)}恢复</button>` : ''}`,
     });
-    $('#d-restore').addEventListener('click', async (e) => {
+    const restoreBtn = $('#d-restore');
+    if (restoreBtn) restoreBtn.addEventListener('click', async (e) => {
       await withBusy(e.currentTarget, '恢复中…', async () => {
         try {
           await api(`/api/items/${item.id}/restore`, { method: 'POST', body: '{}' });
@@ -1634,7 +1704,8 @@ function openDetailView(item, { back = null } = {}) {
         } catch (err) { toastErr(err); }
       });
     });
-    $('#d-purge').addEventListener('click', async (e) => {
+    const purgeBtn = $('#d-purge');
+    if (purgeBtn) purgeBtn.addEventListener('click', async (e) => {
       if (!confirm(`彻底删除「${item.name}」？照片也会一起删掉，不能恢复。`)) return;
       await withBusy(e.currentTarget, '删除中…', async () => {
         try {
@@ -1649,9 +1720,21 @@ function openDetailView(item, { back = null } = {}) {
   }
 
   const hasMore = item.brand || item.model || item.price != null || item.note;
-  const primary = item.status === 'taken_out'
-    ? `<button class="btn btn-primary wide-btn" id="d-return" type="button">${icon('rotate-ccw', 20)}放回去</button>`
-    : `<button class="btn btn-primary wide-btn" id="d-found" type="button">${icon('circle-check', 20)}找到了</button>`;
+  let primary = '';
+  if (item.status === 'taken_out') {
+    primary = `<button class="btn btn-primary wide-btn" id="d-return" type="button">${icon('rotate-ccw', 20)}放回去</button>`;
+  } else if (item.location_id) {
+    primary = `<button class="btn btn-primary wide-btn" id="d-keep" type="button">${icon('circle-check', 20)}还在原处</button>
+      <div class="detail-actions">
+        <button class="btn btn-outline" id="d-use" type="button">${icon('hand', 18)}使用</button>
+        <button class="btn btn-outline" id="d-move" type="button">${icon('arrow-right-left', 18)}存在别处</button>
+      </div>`;
+  } else {
+    primary = `<button class="btn btn-primary wide-btn" id="d-move" type="button">${icon('map-pin', 20)}选个位置放好</button>
+      <div class="detail-actions one">
+        <button class="btn btn-outline" id="d-use" type="button">${icon('hand', 18)}使用</button>
+      </div>`;
+  }
 
   openSheet({
     title: esc(item.name),
@@ -1678,23 +1761,45 @@ function openDetailView(item, { back = null } = {}) {
       <div class="link-section">
         <h3>${icon('link-2', 16)}关联物品</h3>
         ${item.links.length ? linkListHtml(item.links) : '<div class="detail-empty">还没有关联的物品</div>'}
-        <button class="link-add-btn" id="add-link" type="button">${icon('link', 16)}关联一件</button>
+        ${canEditItems() ? `<button class="link-add-btn" id="add-link" type="button">${icon('link', 16)}关联一件</button>` : ''}
         ${item.backlinks.length ? `
           <h3>${icon('link-2', 16)}这些物品也关联了它</h3>
           ${linkListHtml(item.backlinks)}` : ''}
       </div>`,
-    foot: `
-      <button class="btn btn-danger" id="d-delete" type="button">${icon('trash-2', 18)}移到回收站</button>
-      <button class="btn btn-ghost" id="d-edit" type="button">${icon('pencil', 18)}编辑</button>`,
+    foot: canEditItems()
+      ? `<button class="btn btn-danger" id="d-delete" type="button">${icon('trash-2', 18)}移到回收站</button>
+      <button class="btn btn-ghost" id="d-edit" type="button">${icon('pencil', 18)}编辑</button>`
+      : '',
   });
 
-  $('#d-edit').addEventListener('click', () => openDetailEdit(item, { back }));
-  $('#add-link').addEventListener('click', () => openLinkPicker(item, { back: back || null }));
-  const foundBtn = $('#d-found');
-  if (foundBtn) foundBtn.addEventListener('click', () => openFoundSheet(item, { back }));
+  const editBtn = $('#d-edit');
+  if (editBtn) editBtn.addEventListener('click', () => openDetailEdit(item, { back }));
+  const addLinkBtn = $('#add-link');
+  if (addLinkBtn) addLinkBtn.addEventListener('click', () => openLinkPicker(item, { back: back || null }));
+  const runFound = (btn, action) => withBusy(btn, '', async () => {
+    try { await doFound(item, action); } catch (err) { toastErr(err); }
+  });
+  const keepBtn = $('#d-keep');
+  if (keepBtn) keepBtn.addEventListener('click', () => runFound(keepBtn, 'keep'));
+  const useBtn = $('#d-use');
+  if (useBtn) useBtn.addEventListener('click', () => runFound(useBtn, 'take_out'));
+  const moveBtn = $('#d-move');
+  if (moveBtn) moveBtn.addEventListener('click', () => {
+    openLocationPicker({
+      currentId: item.location_id || null,
+      mode: 'move',
+      allowEmpty: false,
+      onPick: async (locId) => {
+        if (!locId) { toast('选一个具体位置', true); return; }
+        await doFound(item, 'move', locId);
+      },
+      onDismiss: () => openItemDetail(item.id, { back }),
+    });
+  });
   const returnBtn = $('#d-return');
   if (returnBtn) returnBtn.addEventListener('click', () => openReturnSheet(item, { back }));
-  $('#d-delete').addEventListener('click', async (e) => {
+  const delBtn = $('#d-delete');
+  if (delBtn) delBtn.addEventListener('click', async (e) => {
     if (!confirm(`把「${item.name}」移到回收站？`)) return;
     await withBusy(e.currentTarget, '处理中…', async () => {
       try {
@@ -1729,80 +1834,29 @@ function choiceHtml(attr, value, iconName, title, desc, recommended = false) {
   </button>`;
 }
 
-function openFoundSheet(item, { back = null } = {}) {
-  const backToDetail = () => openItemDetail(item.id, { back });
-  const hasLoc = !!item.location_id;
-  openSheet({
-    title: `找到了「${esc(item.name)}」`,
-    nested: true,
-    onDismiss: backToDetail,
-    html: `
-      <div class="choice-list">
-        ${hasLoc
-          ? choiceHtml('found', 'keep', 'circle-check', '放回原处', `确认还在：${esc(item.location_path)}`, true)
-          : choiceHtml('found', 'move', 'map-pin', '选个位置放好', '它还没有位置，选一下放在哪', true)}
-        ${hasLoc ? choiceHtml('found', 'move', 'arrow-right-left', '换个位置', '它被挪到别处了，选个新位置') : ''}
-        ${choiceHtml('found', 'take_out', 'hand', '拿出来用了', '标记「已拿出」，用完记得放回去')}
-      </div>`,
-    foot: `<button class="btn btn-ghost" id="found-cancel" type="button">取消</button>`,
-  });
-  $('#found-cancel').addEventListener('click', () => attemptSheetDismiss());
-  const setDisabled = (on) => sheet.querySelectorAll('.choice').forEach((b) => {
-    b.disabled = on;
-    if (on) b.setAttribute('aria-busy', 'true'); else b.removeAttribute('aria-busy');
-  });
-  sheet.querySelectorAll('[data-found]').forEach((el) => el.addEventListener('click', async () => {
-    const action = el.dataset.found;
-    if (action === 'move') {
-      openLocationPicker({
-        currentId: hasLoc ? item.location_id : null,
-        mode: 'move',
-        allowEmpty: false,
-        onPick: async (locId) => {
-          if (!locId) { toast('选一个具体位置', true); return; }
-          await doFound(item, 'move', locId);
-        },
-        onDismiss: () => openFoundSheet(item, { back }),
-      });
-      return;
-    }
-    if (sheetBusy > 0) return;
-    setDisabled(true);
-    sheetBusy++;
-    try {
-      await doFound(item, action, null);
-    } catch (e) {
-      toastErr(e);
-      setDisabled(false);
-    } finally {
-      sheetBusy = Math.max(0, sheetBusy - 1);
-    }
-  }));
-}
-
 async function doFound(item, action, locationId) {
   const updated = await api(`/api/items/${item.id}/found`, {
     method: 'POST',
     body: JSON.stringify({ action, location_id: locationId || undefined }),
   });
-  toast(action === 'take_out' ? '已标记拿出，记得放回去' : action === 'move' ? '位置已更新' : '确认好了');
+  toast(action === 'take_out' ? '已放进「使用中」，用完记得放回' : action === 'move' ? '位置已更新' : '确认好了');
   await render();
   openItemDetail(updated.id);
 }
 
-function openReturnSheet(item, { back = null } = {}) {
+function openReturnSheet(item, { back = null, fromHome = false } = {}) {
   const backToDetail = () => openItemDetail(item.id, { back });
   const hasLoc = !!item.location_id;
   openSheet({
     title: `把「${esc(item.name)}」放回去`,
-    nested: true,
-    onDismiss: backToDetail,
+    nested: !fromHome,
+    onDismiss: fromHome ? null : backToDetail,
     html: `
       <div class="choice-list">
         ${hasLoc
           ? choiceHtml('return', 'here', 'rotate-ccw', '放回原位', esc(item.location_path), true)
           : choiceHtml('return', 'other', 'map-pin', '选个位置放回', '它还没有位置，选一下放在哪', true)}
-        ${hasLoc ? choiceHtml('return', 'other', 'arrow-right-left', '换个位置放回', '选一个新位置') : ''}
+        ${hasLoc ? choiceHtml('return', 'other', 'arrow-right-left', '放到别处', '选一个新位置') : ''}
       </div>`,
     foot: `<button class="btn btn-ghost" id="return-cancel" type="button">取消</button>`,
   });
@@ -1820,16 +1874,16 @@ function openReturnSheet(item, { back = null } = {}) {
         allowEmpty: false,
         onPick: async (locId) => {
           if (!locId) { toast('选一个具体位置', true); return; }
-          await doReturn(item, locId);
+          await doReturn(item, locId, { fromHome });
         },
-        onDismiss: () => openReturnSheet(item, { back }),
+        onDismiss: () => openReturnSheet(item, { back, fromHome }),
       });
       return;
     }
     setDisabled(true);
     sheetBusy++;
     try {
-      await doReturn(item, null);
+      await doReturn(item, null, { fromHome });
     } catch (e) {
       toastErr(e);
       setDisabled(false);
@@ -1839,14 +1893,19 @@ function openReturnSheet(item, { back = null } = {}) {
   }));
 }
 
-async function doReturn(item, locationId) {
+async function doReturn(item, locationId, { fromHome = false } = {}) {
   const updated = await api(`/api/items/${item.id}/return`, {
     method: 'POST',
     body: JSON.stringify(locationId ? { location_id: locationId } : {}),
   });
   toast('放回去了');
-  await render();
-  openItemDetail(updated.id);
+  if (fromHome) {
+    closeSheetProgrammatic();
+    await render();
+  } else {
+    await render();
+    openItemDetail(updated.id);
+  }
 }
 
 /* ---------------- 关联选择器 ---------------- */
@@ -2074,64 +2133,360 @@ function openDetailEdit(item, opts = {}) {
   });
 }
 
-/* ---------------- 家庭密码 ---------------- */
-async function checkAuth() {
-  const me = await api('/api/me');
-  if (me.auth_required && !me.authed) {
-    main.innerHTML = `
-      <div class="login-box">
-        <div class="login-icon" aria-hidden="true">${icon('lock', 30)}</div>
-        <h2>输入家庭密码</h2>
-        <div class="field">
-          <label class="sr-only" for="pwd">家庭密码</label>
-          <input type="text" id="pwd" placeholder="家庭密码" autocomplete="off" aria-label="家庭密码"
-            style="text-align:center; -webkit-text-security: disc;">
-        </div>
-        <button class="btn btn-primary" id="pwd-btn" type="button" style="width:100%;">进去</button>
-      </div>`;
-    const addBtn = $('#btn-add');
-    if (addBtn) addBtn.style.display = 'none';
-    const submit = async () => {
-      const btn = $('#pwd-btn');
-      if (!btn || btn.disabled) return;
-      btn.disabled = true;
-      btn.setAttribute('aria-busy', 'true');
-      btn.textContent = '进去中…';
-      try {
-        await api('/api/login', { method: 'POST', body: JSON.stringify({ password: $('#pwd').value }) });
-        if (addBtn) addBtn.style.display = '';
-        render().catch(toastErr);
-      } catch (e) {
-        btn.disabled = false;
-        btn.removeAttribute('aria-busy');
-        btn.innerHTML = '进去';
-        toastErr(e);
-      }
-    };
-    $('#pwd-btn').addEventListener('click', submit);
-    $('#pwd').addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
-    return false;
-  }
-  return true;
+/* ---------------- 家庭账号：建家 / 登录 / 成员管理 ---------------- */
+function authBrandHtml() {
+  return `<div class="auth-brand"><span class="brand-icon" aria-hidden="true">${icon('house', 18)}</span>放哪儿了</div>`;
 }
 
-/* ---------------- 启动 ---------------- */
-(async () => {
+function permissionSummary(u) {
+  if (!u) return '';
+  if (u.is_admin) return '管理员 · 可编辑物品 · 可管理位置';
+  const parts = [];
+  if (u.can_edit_items) parts.push('可编辑物品');
+  if (u.can_manage_locations) parts.push('可管理位置');
+  return parts.length ? parts.join(' · ') : '可使用和记一件';
+}
+
+function paintHeaderUser() {
+  const chip = $('#user-chip');
+  if (!chip) return;
+  if (!me) { chip.hidden = true; return; }
+  chip.hidden = false;
+  $('#user-avatar').textContent = (me.name || '?').slice(0, 1);
+  $('#user-name').textContent = me.name || '';
+  chip.setAttribute('aria-label', `账号与成员：${me.name || ''}`);
+  chip.onclick = () => openAccountSheet();
+}
+
+function handleSessionLost() {
+  if (authScreen) return;
+  me = null;
+  if (sheetOpen) closeSheetProgrammatic();
+  stopGraph();
+  showLogin().catch(() => {});
+}
+
+async function refreshMe() {
   try {
-    if (!(await checkAuth())) return;
-    const params = new URLSearchParams(location.search);
-    const tab = params.get('tab');
-    if (VALID_TABS.includes(tab)) currentTab = tab;
-    const q = params.get('q');
-    if (q) searchEl.value = q;
-    bindTabClicks();
-    $('#btn-add').addEventListener('click', () => openAdd());
-    syncTabs();
-    updateAddBtn();
-    const wantAdd = location.hash === '#add';
-    updateUrl(false);
-    await render();
-    if (wantAdd) openAdd();
+    const info = await api('/api/me');
+    authInfo = info;
+    homeName = info.home_name || homeName;
+    me = info.authed ? info.user : null;
+  } catch {
+    me = null;
+  }
+  return me;
+}
+
+function openAccountSheet() {
+  if (!me) return;
+  openSheet({
+    title: '账号与成员',
+    html: `
+      <div class="account-line">
+        <span class="member-avatar" aria-hidden="true">${esc((me.name || '?').slice(0, 1))}</span>
+        <span class="member-text">
+          <b>${esc(me.name)}${me.is_admin ? ' · 管理员' : ''}</b>
+          <span>${esc(homeName)} · ${esc(permissionSummary(me))}</span>
+        </span>
+      </div>
+      <div class="more-list">
+        ${isAdmin() ? `<button class="more-row" type="button" id="acct-members">
+          <span class="more-ic">${icon('house', 22)}</span>
+          <span class="more-text"><b>家庭成员</b><span>添加成员、设密码和权限</span></span>
+          <span class="more-chev">${icon('chevron-right', 18)}</span>
+        </button>` : ''}
+        <button class="more-row" type="button" id="acct-switch">
+          <span class="more-ic">${icon('log-out', 22)}</span>
+          <span class="more-text"><b>切换成员</b><span>退出当前成员，换一位家人使用</span></span>
+          <span class="more-chev">${icon('chevron-right', 18)}</span>
+        </button>
+      </div>`,
+    foot: `<button class="btn btn-ghost" id="acct-close" type="button">关闭</button>`,
+  });
+  $('#acct-close').addEventListener('click', attemptSheetDismiss);
+  const memBtn = $('#acct-members');
+  if (memBtn) memBtn.addEventListener('click', () => openMembersSheet({ nested: true, onDismiss: () => openAccountSheet() }));
+  $('#acct-switch').addEventListener('click', () => doLogout());
+}
+
+async function openMembersSheet({ nested = false, onDismiss = null } = {}) {
+  let users;
+  try {
+    users = (await api('/api/users')).users;
+  } catch (e) {
+    toastErr(e);
+    if (e.status === 403) { await refreshMe(); openAccountSheet(); }
+    return;
+  }
+  const rows = users.map((u) => `
+    <div class="member-row">
+      <button class="member-main" type="button" data-edit-member="${u.id}" aria-label="编辑成员「${esc(u.name)}」">
+        <span class="member-avatar" aria-hidden="true">${esc((u.name || '?').slice(0, 1))}</span>
+        <span class="member-text">
+          <b>${esc(u.name)}${me && u.id === me.id ? '（我）' : ''}</b>
+          <span class="member-badges">
+            ${u.is_admin ? '<span class="member-badge admin">管理员</span>' : ''}
+            ${!u.is_admin && u.can_edit_items ? '<span class="member-badge">可编辑物品</span>' : ''}
+            ${!u.is_admin && u.can_manage_locations ? '<span class="member-badge">可管理位置</span>' : ''}
+            ${!u.is_admin && !u.can_edit_items && !u.can_manage_locations ? '<span class="member-badge">可使用</span>' : ''}
+            ${u.active ? '' : '<span class="member-badge off">已停用</span>'}
+          </span>
+        </span>
+      </button>
+      <button class="member-edit" type="button" data-edit-member="${u.id}">编辑</button>
+    </div>`).join('');
+  openSheet({
+    title: '家庭成员',
+    nested,
+    onDismiss,
+    html: `
+      <p class="auth-note">所有成员都能查看、搜索、记一件、使用和放回物品。需要改物品信息或管理房间位置时，再给对应权限。</p>
+      <div class="member-list">${rows}</div>`,
+    foot: `<button class="btn btn-ghost" id="members-close" type="button">${nested ? '返回' : '完成'}</button>
+           <button class="btn btn-primary" id="member-add" type="button">${icon('plus', 18)}加成员</button>`,
+  });
+  $('#members-close').addEventListener('click', attemptSheetDismiss);
+  const reopen = () => openMembersSheet({ nested, onDismiss });
+  $('#member-add').addEventListener('click', () => openMemberForm(null, { onDone: reopen, onDismiss: reopen }));
+  sheet.querySelectorAll('[data-edit-member]').forEach((el) => el.addEventListener('click', () => {
+    const u = users.find((x) => String(x.id) === String(el.dataset.editMember));
+    if (u) openMemberForm(u, { onDone: reopen, onDismiss: reopen });
+  }));
+}
+
+function openMemberForm(member, { onDone, onDismiss } = {}) {
+  const isEdit = !!member;
+  const isSelf = isEdit && me && member.id === me.id;
+  const roleAdmin = isEdit ? !!member.is_admin : false;
+  const canEdit = isEdit ? !!member.can_edit_items : false;
+  const canManage = isEdit ? !!member.can_manage_locations : false;
+  const active = isEdit ? !!member.active : true;
+  openSheet({
+    title: isEdit ? `编辑成员「${esc(member.name)}」` : '添加成员',
+    nested: !!isEdit || !!onDismiss,
+    onDismiss: onDismiss || null,
+    html: `
+      <div class="field">
+        <label for="mf-name">怎么称呼</label>
+        <input type="text" id="mf-name" value="${isEdit ? esc(member.name) : ''}" placeholder="比如：妈妈" autocomplete="off" maxlength="20">
+      </div>
+      <div class="field">
+        <label for="mf-passcode">${isEdit ? '新密码（4-6 位数字，留空不改）' : '密码（4-6 位数字）'}</label>
+        <input type="password" id="mf-passcode" class="auth-passcode" inputmode="numeric" maxlength="6" autocomplete="new-password" placeholder="${isEdit ? '不改就留空' : '比如 1357'}">
+      </div>
+      <div class="field">
+        <label for="mf-hint">密码提示（选填）</label>
+        <input type="text" id="mf-hint" value="${isEdit ? esc(member.hint || '') : ''}" placeholder="比如：生日月份" autocomplete="off" maxlength="40">
+      </div>
+      <div class="field">
+        <label>权限</label>
+        <label class="check-row"><input type="checkbox" id="mf-admin" ${roleAdmin ? 'checked' : ''}><span>设为管理员<small>可以管理家庭成员和导出备份，默认拥有全部权限</small></span></label>
+        <label class="check-row"><input type="checkbox" id="mf-edit" ${canEdit || roleAdmin ? 'checked' : ''} ${roleAdmin ? 'disabled' : ''}><span>可编辑物品<small>改名字/备注、删到回收站、加减标签、关联物品</small></span></label>
+        <label class="check-row"><input type="checkbox" id="mf-loc" ${canManage || roleAdmin ? 'checked' : ''} ${roleAdmin ? 'disabled' : ''}><span>可管理位置<small>新建、改名、删除房间和柜子 / 抽屉</small></span></label>
+        <p class="auth-note" style="margin-top:0;">所有成员都可以查看、搜索、记一件、使用和放回物品。</p>
+      </div>
+      ${isEdit ? `<div class="field">
+        <label>账号状态</label>
+        <label class="check-row"><input type="checkbox" id="mf-active" ${active ? 'checked' : ''} ${isSelf ? 'disabled' : ''}><span>启用这位成员<small>${isSelf ? '不能停用自己，避免把自己锁在外面' : '停用后不能登录，记过的东西和记录都保留'}</small></span></label>
+      </div>` : ''}`,
+    foot: `<button class="btn btn-ghost" id="mf-cancel" type="button">取消</button>
+           <button class="btn btn-primary" id="mf-save" type="button">保存</button>`,
+  });
+  const adminCb = $('#mf-admin'), editCb = $('#mf-edit'), locCb = $('#mf-loc');
+  const syncAdmin = () => {
+    const admin = adminCb.checked;
+    editCb.disabled = admin;
+    locCb.disabled = admin;
+    if (admin) { editCb.checked = true; locCb.checked = true; }
+  };
+  adminCb.addEventListener('change', syncAdmin);
+  $('#mf-cancel').addEventListener('click', () => { if (onDismiss) onDismiss(); else closeSheet(); });
+  $('#mf-save').addEventListener('click', async (e) => {
+    clearFormErrors($('#sheet-body'));
+    const nameInput = $('#mf-name'), passInput = $('#mf-passcode');
+    const name = nameInput.value.trim();
+    const passcode = passInput.value.trim();
+    if (!name) { setFieldError(nameInput, '写下成员怎么称呼'); return; }
+    if (!isEdit && !/^\d{4,6}$/.test(passcode)) { setFieldError(passInput, '密码请用 4-6 位数字'); return; }
+    if (isEdit && passcode && !/^\d{4,6}$/.test(passcode)) { setFieldError(passInput, '密码请用 4-6 位数字'); return; }
+    const payload = {
+      name,
+      hint: $('#mf-hint').value.trim(),
+      role: adminCb.checked ? 'admin' : 'member',
+      can_edit_items: adminCb.checked ? true : editCb.checked,
+      can_manage_locations: adminCb.checked ? true : locCb.checked,
+    };
+    if (passcode) payload.passcode = passcode;
+    if (isEdit) payload.active = isSelf ? true : $('#mf-active').checked;
+    await withBusy(e.currentTarget, '保存中…', async () => {
+      try {
+        if (isEdit) await api(`/api/users/${member.id}`, { method: 'PATCH', body: JSON.stringify(payload) });
+        else await api('/api/users', { method: 'POST', body: JSON.stringify(payload) });
+        toast(isEdit ? '成员已更新' : `已添加：${name}`);
+        if (isSelf) {
+          await refreshMe();
+          if (!me) { doLogout(); return; }
+          paintHeaderUser();
+          render().catch(() => {});
+        }
+        if (onDone) await onDone(); else closeSheetProgrammatic();
+      } catch (err) {
+        toastErr(err);
+      }
+    });
+  });
+}
+
+function showSetup() {
+  authScreen = true;
+  me = null;
+  document.body.classList.add('auth-locked');
+  const chip = $('#user-chip');
+  if (chip) chip.hidden = true;
+  main.classList.remove('loc-tab-main');
+  const gate = !!(authInfo && authInfo.app_password_gate);
+  main.innerHTML = `<div class="auth-page">
+    ${authBrandHtml()}
+    <p class="auth-lead">先建一个家，再把家人加进来。以后每人用自己的密码进入，一起记、一起找。</p>
+    <div class="auth-card">
+      <h2>创建你的家</h2>
+      <p class="auth-sub">你是第一位管理员，之后可以添加家庭成员、设置权限。</p>
+      <div class="field">
+        <label for="setup-home">家 / 仓库的名字</label>
+        <input type="text" id="setup-home" value="${esc(homeName || '我的家')}" maxlength="30" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="setup-name">管理员怎么称呼</label>
+        <input type="text" id="setup-name" placeholder="比如：爸爸、妈妈" maxlength="20" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="setup-passcode">管理员密码（4-6 位数字）</label>
+        <input type="password" id="setup-passcode" class="auth-passcode" inputmode="numeric" maxlength="6" autocomplete="new-password" placeholder="比如 2580">
+      </div>
+      <div class="field">
+        <label for="setup-hint">密码提示（选填）</label>
+        <input type="text" id="setup-hint" placeholder="比如：家里的门牌号" maxlength="40" autocomplete="off">
+      </div>
+      ${gate ? `<div class="field">
+        <label for="setup-legacy">部署时设置的家庭密码</label>
+        <input type="password" id="setup-legacy" autocomplete="off" placeholder="APP_PASSWORD">
+      </div>` : ''}
+      <p class="auth-note">${icon('lock', 13)} 密码只保存在你自己的 NAS 里，用 4-6 位数字就好，方便家里人记。</p>
+      <button class="btn btn-primary wide-btn" id="setup-submit" type="button">创建我的家</button>
+    </div>
+  </div>`;
+  $('#setup-submit').addEventListener('click', async (e) => {
+    clearFormErrors(main);
+    const homeInput = $('#setup-home'), nameInput = $('#setup-name');
+    const passInput = $('#setup-passcode'), hintInput = $('#setup-hint'), legacyInput = $('#setup-legacy');
+    const payload = {
+      home_name: homeInput.value.trim() || '我的家',
+      name: nameInput.value.trim(),
+      passcode: passInput.value.trim(),
+      hint: hintInput.value.trim(),
+      legacy_password: legacyInput ? legacyInput.value : '',
+    };
+    if (!payload.name) { setFieldError(nameInput, '写下管理员怎么称呼'); return; }
+    if (!/^\d{4,6}$/.test(payload.passcode)) { setFieldError(passInput, '密码请用 4-6 位数字'); return; }
+    await withBusy(e.currentTarget, '创建中…', async () => {
+      try {
+        const res = await api('/api/setup', { method: 'POST', body: JSON.stringify(payload) });
+        me = res.user;
+        homeName = res.home_name || payload.home_name;
+        authInfo = { ...(authInfo || {}), setup_required: false, authed: true, home_name: homeName, user: me };
+        toast('家建好了');
+        showSetupMembers();
+      } catch (err) {
+        toastErr(err);
+      }
+    });
+  });
+}
+
+async function showSetupMembers() {
+  authScreen = true;
+  document.body.classList.add('auth-locked');
+  main.innerHTML = `<div class="auth-page">
+    ${authBrandHtml()}
+    <p class="auth-lead">「${esc(homeName)}」建好了。可以把家人加进来，也可以先跳过，以后在「账号与成员」里再加。</p>
+    <div class="auth-card" id="setup-members-card">
+      <h2>添加家庭成员</h2>
+      <p class="auth-sub">每个人用自己的 4-6 位数字密码进入；都可以查看、记一件、使用和放回。</p>
+      <div id="setup-member-list"></div>
+      <div class="field">
+        <label for="sm-name">怎么称呼</label>
+        <input type="text" id="sm-name" maxlength="20" placeholder="比如：妈妈" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="sm-passcode">密码（4-6 位数字）</label>
+        <input type="password" id="sm-passcode" class="auth-passcode" inputmode="numeric" maxlength="6" autocomplete="new-password" placeholder="比如 1357">
+      </div>
+      <div class="field">
+        <label for="sm-hint">密码提示（选填）</label>
+        <input type="text" id="sm-hint" maxlength="40" placeholder="比如：生日月份" autocomplete="off">
+      </div>
+      <label class="check-row"><input type="checkbox" id="sm-edit"><span>可编辑物品<small>改名字/备注、删到回收站、加减标签、关联物品</small></span></label>
+      <label class="check-row"><input type="checkbox" id="sm-loc"><span>可管理位置<small>新建、改名、删除房间和柜子 / 抽屉</small></span></label>
+      <button class="btn btn-outline wide-btn" id="sm-add" type="button" style="margin-top:10px;">${icon('plus', 18)}添加这位成员</button>
+      <button class="btn btn-primary wide-btn" id="setup-done" type="button" style="margin-top:10px;">进入首页</button>
+    </div>
+  </div>`;
+  const refreshAdded = async () => {
+    let added = [];
+    try { added = (await api('/api/users')).users.filter((u) => u.id !== me.id); } catch { added = []; }
+    const list = $('#setup-member-list');
+    if (!list) return;
+    list.innerHTML = added.length ? `<div class="member-list">${added.map((u) => `
+      <div class="member-row">
+        <span class="member-avatar" aria-hidden="true">${esc((u.name || '?').slice(0, 1))}</span>
+        <span class="member-text"><b>${esc(u.name)}</b>
+        <span class="member-badges">
+          ${u.can_edit_items ? '<span class="member-badge">可编辑物品</span>' : ''}
+          ${u.can_manage_locations ? '<span class="member-badge">可管理位置</span>' : ''}
+          ${!u.can_edit_items && !u.can_manage_locations ? '<span class="member-badge">可使用</span>' : ''}
+        </span></span>
+      </div>`).join('')}</div>` : '';
+  };
+  await refreshAdded();
+  $('#sm-add').addEventListener('click', async (e) => {
+    clearFormErrors($('#setup-members-card'));
+    const nameInput = $('#sm-name'), passInput = $('#sm-passcode');
+    const payload = {
+      name: nameInput.value.trim(),
+      passcode: passInput.value.trim(),
+      hint: $('#sm-hint').value.trim(),
+      role: 'member',
+      can_edit_items: $('#sm-edit').checked,
+      can_manage_locations: $('#sm-loc').checked,
+    };
+    if (!payload.name) { setFieldError(nameInput, '写下成员怎么称呼'); return; }
+    if (!/^\d{4,6}$/.test(payload.passcode)) { setFieldError(passInput, '密码请用 4-6 位数字'); return; }
+    await withBusy(e.currentTarget, '添加中…', async () => {
+      try {
+        await api('/api/users', { method: 'POST', body: JSON.stringify(payload) });
+        toast(`已添加：${payload.name}`);
+        nameInput.value = ''; passInput.value = ''; $('#sm-hint').value = '';
+        $('#sm-edit').checked = false; $('#sm-loc').checked = false;
+        await refreshAdded();
+      } catch (err) {
+        toastErr(err);
+      }
+    });
+  });
+  $('#setup-done').addEventListener('click', () => startApp());
+}
+
+async function showLogin() {
+  authScreen = true;
+  me = null;
+  document.body.classList.add('auth-locked');
+  const chip = $('#user-chip');
+  if (chip) chip.hidden = true;
+  main.classList.remove('loc-tab-main');
+  let data;
+  try {
+    data = await api('/api/auth/members');
   } catch (e) {
     main.innerHTML = emptyHtml({
       iconName: 'triangle-alert',
@@ -2141,5 +2496,133 @@ async function checkAuth() {
     });
     const retry = $('#boot-retry');
     if (retry) retry.addEventListener('click', () => location.reload());
+    return;
   }
-})();
+  if (data.setup_required) {
+    try { authInfo = await api('/api/me'); } catch { authInfo = null; }
+    return showSetup();
+  }
+  homeName = data.home_name || homeName;
+  const members = data.members || [];
+  main.innerHTML = `<div class="auth-page" id="login-page">
+    ${authBrandHtml()}
+    <p class="auth-lead">${esc(homeName)} · 选一位成员，输入自己的密码。</p>
+    <div class="auth-card" id="login-card"></div>
+  </div>`;
+  const card = $('#login-card');
+  const paintList = () => {
+    card.innerHTML = `<h2>谁在用？</h2>
+      <p class="auth-sub">每位家人有自己的密码，东西大家一起看、一起记。</p>
+      ${members.length ? `<div class="auth-members">${members.map((m) => `
+        <button class="auth-member" type="button" data-member-id="${m.id}">
+          <span class="auth-avatar" aria-hidden="true">${esc((m.name || '?').slice(0, 1))}</span>
+          <span class="auth-member-text"><b>${esc(m.name)}</b><span>${m.hint ? '有密码提示' : '点击输入密码'}</span></span>
+          <span class="more-chev" aria-hidden="true">${icon('chevron-right', 18)}</span>
+        </button>`).join('')}</div>` : '<div class="auth-hint">还没有可用的成员，请管理员在「账号与成员」里添加或启用成员。</div>'}`;
+    card.querySelectorAll('[data-member-id]').forEach((el) => el.addEventListener('click', () => {
+      const m = members.find((x) => String(x.id) === String(el.dataset.memberId));
+      if (m) paintPass(m);
+    }));
+  };
+  const paintPass = (m) => {
+    card.innerHTML = `
+      <button class="auth-back" id="auth-back" type="button">${icon('arrow-left', 18)}换个成员</button>
+      <div class="auth-who">
+        <span class="auth-avatar" aria-hidden="true">${esc((m.name || '?').slice(0, 1))}</span>
+        <div><b>${esc(m.name)}</b><span>${esc(homeName)}</span></div>
+      </div>
+      ${m.hint
+        ? `<div class="auth-hint">${icon('key-round', 15)} 密码提示：${esc(m.hint)}</div>`
+        : '<div class="auth-hint">没有设置密码提示，想想自己设的 4-6 位数字。</div>'}
+      <div class="field">
+        <label class="sr-only" for="login-passcode">密码</label>
+        <input class="auth-passcode" id="login-passcode" type="password" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="输入密码">
+      </div>
+      <button class="btn btn-primary wide-btn" id="login-submit" type="button">进入</button>`;
+    const input = $('#login-passcode');
+    const btn = $('#login-submit');
+    $('#auth-back').addEventListener('click', paintList);
+    input.focus();
+    const submit = async () => {
+      if (btn.disabled) return;
+      clearFormErrors(card);
+      const passcode = input.value.trim();
+      if (!/^\d{4,6}$/.test(passcode)) { setFieldError(input, '请输入 4-6 位数字密码'); return; }
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+      btn.textContent = '进入中…';
+      try {
+        const res = await api('/api/login', { method: 'POST', body: JSON.stringify({ user_id: m.id, passcode }) });
+        me = res.user;
+        homeName = res.home_name || homeName;
+        authInfo = { ...(authInfo || {}), authed: true, user: me, home_name: homeName, setup_required: false };
+        toast(`你好，${me.name}`);
+        startApp();
+      } catch (e) {
+        btn.disabled = false;
+        btn.removeAttribute('aria-busy');
+        btn.textContent = '进入';
+        input.value = '';
+        setFieldError(input, e.message || '密码不对，再试试');
+      }
+    };
+    btn.addEventListener('click', submit);
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+  };
+  paintList();
+}
+
+async function doLogout() {
+  try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
+  me = null;
+  if (sheetOpen) closeSheetProgrammatic();
+  stopGraph();
+  await showLogin();
+}
+
+async function startApp() {
+  authScreen = false;
+  document.body.classList.remove('auth-locked');
+  if (!me) { await showLogin(); return; }
+  paintHeaderUser();
+  const params = new URLSearchParams(location.search);
+  const tab = params.get('tab');
+  if (VALID_TABS.includes(tab)) currentTab = tab;
+  const q = params.get('q');
+  if (q) searchEl.value = q;
+  if (!appBound) {
+    appBound = true;
+    bindTabClicks();
+    $('#btn-add').addEventListener('click', () => openAdd());
+  }
+  syncTabs();
+  updateAddBtn();
+  const wantAdd = location.hash === '#add';
+  updateUrl(false);
+  await render();
+  if (wantAdd) openAdd();
+}
+
+/* ---------------- 启动 ---------------- */
+async function initAuth() {
+  try {
+    authInfo = await api('/api/me');
+    homeName = authInfo.home_name || '我的家';
+    if (authInfo.setup_required) return showSetup();
+    if (!authInfo.authed) return showLogin();
+    me = authInfo.user;
+    return startApp();
+  } catch (e) {
+    document.body.classList.add('auth-locked');
+    main.innerHTML = emptyHtml({
+      iconName: 'triangle-alert',
+      title: '连不上服务',
+      desc: esc(e.message || '请检查服务有没有启动'),
+      actions: `<button class="btn btn-primary" id="boot-retry" type="button">重试</button>`,
+    });
+    const retry = $('#boot-retry');
+    if (retry) retry.addEventListener('click', () => location.reload());
+  }
+}
+
+initAuth();

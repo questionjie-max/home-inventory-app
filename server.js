@@ -8,6 +8,9 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { AsyncLocalStorage } = require('node:async_hooks');
+
+const reqContext = new AsyncLocalStorage();
 const { DatabaseSync } = require('node:sqlite');
 
 const PORT = parseInt(process.env.PORT || '18765', 10);
@@ -76,6 +79,7 @@ function migrate() {
   ensureColumn('items', 'price', 'REAL');
   ensureColumn('items', 'status', "TEXT NOT NULL DEFAULT 'in_place'");
   ensureColumn('items', 'last_confirmed_at', 'TEXT');
+  ensureColumn('items', 'taken_out_at', 'TEXT');
   // v0.2 新表（一次建好；embeddings 第三期才填充）
   db.exec(`
     CREATE TABLE IF NOT EXISTS tags (
@@ -111,19 +115,46 @@ function migrate() {
       text_hash  TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS settings (
+      key   TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS users (
+      id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+      name                 TEXT NOT NULL UNIQUE,
+      role                 TEXT NOT NULL DEFAULT 'member',
+      passcode_hash        TEXT NOT NULL,
+      passcode_salt        TEXT NOT NULL,
+      hint                 TEXT NOT NULL DEFAULT '',
+      can_edit_items       INTEGER NOT NULL DEFAULT 0,
+      can_manage_locations INTEGER NOT NULL DEFAULT 0,
+      active               INTEGER NOT NULL DEFAULT 1,
+      created_at           TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+      updated_at           TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+      last_login_at        TEXT
+    );
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id    INTEGER NOT NULL REFERENCES users(id),
+      created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+      expires_at INTEGER NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_events_item ON events(item_id);
     CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
     CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
   `);
+  ensureColumn('events', 'user_id', 'INTEGER');
 }
 migrate();
 
 // 事件日志：只追加不修改，是统计与 agent 提醒的事实来源
 function logEvent(type, itemId, { from = null, to = null, detail = null } = {}) {
+  const userId = reqContext.getStore()?.userId || null;
   db.prepare(
-    `INSERT INTO events (item_id, type, from_location_id, to_location_id, detail)
-     VALUES (?, ?, ?, ?, ?)`
-  ).run(itemId, type, from, to, detail ? JSON.stringify(detail) : null);
+    `INSERT INTO events (item_id, type, from_location_id, to_location_id, detail, user_id)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(itemId, type, from, to, detail ? JSON.stringify(detail) : null, userId);
 }
 
 // ---------- 演示数据（仅 SEED_DEMO=1 且库为空时） ----------
@@ -238,6 +269,7 @@ function itemView(row) {
     price: row.price === null || row.price === undefined ? null : row.price,
     status: row.status || 'in_place',
     last_confirmed_at: row.last_confirmed_at || null,
+    taken_out_at: row.taken_out_at || null,
     created_at: row.created_at,
     updated_at: row.updated_at,
     deleted_at: row.deleted_at,
@@ -375,15 +407,126 @@ function savePhoto(dataUrl) {
   return file;
 }
 
-// ---------- 简单家庭密码 ----------
-const AUTH_COOKIE = 'home_inv_auth';
-function authToken() {
-  return crypto.createHash('sha256').update('home-inventory:' + APP_PASSWORD).digest('hex');
+// ---------- 家庭账号：成员 + 4-6 位数字密码 + 会话 ----------
+// APP_PASSWORD 现在只作为首次建库前的一道门槛（防止局域网里别人抢先创建），
+// 建好家之后由家庭成员和各自密码接管。
+const SESSION_COOKIE = 'home_inv_session';
+const SESSION_TTL_MS = 365 * 24 * 3600 * 1000;
+const PASSCODE_RE = /^\d{4,6}$/;
+const loginFails = new Map();
+
+function sha256(text) {
+  return crypto.createHash('sha256').update(text).digest('hex');
 }
-function isAuthed(req) {
-  if (!APP_PASSWORD) return true;
-  const cookie = req.headers.cookie || '';
-  return cookie.split(';').some((p) => p.trim() === `${AUTH_COOKIE}=${authToken()}`);
+function hashPasscode(passcode, salt) {
+  return crypto.scryptSync(String(passcode), salt, 32).toString('hex');
+}
+function makePasscode(passcode) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return { salt, hash: hashPasscode(passcode, salt) };
+}
+function checkPasscode(passcode, salt, hash) {
+  try {
+    const a = Buffer.from(hashPasscode(passcode, salt), 'hex');
+    const b = Buffer.from(hash || '', 'hex');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+  }
+  return out;
+}
+function sessionTokenFromReq(req) {
+  return parseCookies(req)[SESSION_COOKIE] || null;
+}
+function setSessionCookie(res, token) {
+  res.setHeader('Set-Cookie',
+    `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}; SameSite=Lax`);
+}
+function clearSessionCookie(res) {
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; Max-Age=0; SameSite=Lax`);
+}
+function createSession(res, userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const expires = Date.now() + SESSION_TTL_MS;
+  db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)')
+    .run(sha256(token), userId, expires);
+  setSessionCookie(res, token);
+  return token;
+}
+function userFromReq(req) {
+  const token = sessionTokenFromReq(req);
+  if (!token) return null;
+  const hash = sha256(token);
+  const row = db.prepare(
+    `SELECT u.*, s.expires_at AS session_expires_at, s.token_hash AS session_token_hash
+     FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`
+  ).get(hash);
+  if (!row) return null;
+  if (!row.active || row.session_expires_at <= Date.now()) {
+    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hash);
+    return null;
+  }
+  return row;
+}
+function dropSessionsForUser(userId) {
+  db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+}
+function getSetting(key) {
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+  return row ? row.value : null;
+}
+function setSetting(key, value) {
+  db.prepare(
+    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  ).run(key, value);
+}
+function publicUser(u) {
+  const isAdmin = u.role === 'admin';
+  return {
+    id: u.id,
+    name: u.name,
+    role: u.role,
+    is_admin: isAdmin,
+    can_edit_items: !!(isAdmin || u.can_edit_items),
+    can_manage_locations: !!(isAdmin || u.can_manage_locations),
+  };
+}
+function adminUserView(u) {
+  return {
+    ...publicUser(u),
+    hint: u.hint || '',
+    active: !!u.active,
+    created_at: u.created_at,
+    last_login_at: u.last_login_at || null,
+  };
+}
+function requireAdmin(req, res) {
+  if (req.user && req.user.role === 'admin') return true;
+  sendJson(res, 403, { error: '只有管理员可以做这件事' });
+  return false;
+}
+function canEditItems(user) {
+  return !!user && (user.role === 'admin' || !!user.can_edit_items);
+}
+function canManageLocations(user) {
+  return !!user && (user.role === 'admin' || !!user.can_manage_locations);
+}
+function requireEditItems(req, res) {
+  if (canEditItems(req.user)) return true;
+  sendJson(res, 403, { error: '当前成员没有编辑物品的权限' });
+  return false;
+}
+function requireManageLocations(req, res) {
+  if (canManageLocations(req.user)) return true;
+  sendJson(res, 403, { error: '当前成员没有管理位置的权限' });
+  return false;
 }
 
 // ---------- ZIP 打包（store 模式，零依赖） ----------
@@ -497,31 +640,164 @@ const MIME = {
   '.webp': 'image/webp',
 };
 
-const server = http.createServer(async (req, res) => {
+const server = http.createServer((req, res) => reqContext.run({ userId: null }, async () => {
   try {
     const url = new URL(req.url, 'http://localhost');
     const pathname = url.pathname;
+    const userCount = db.prepare('SELECT COUNT(*) AS c FROM users').get().c;
+    const homeName = getSetting('home_name') || '我的家';
 
-    // 登录
+    // ---- 公开的账号入口 ----
+    if (pathname === '/api/me' && req.method === 'GET') {
+      const user = userCount ? userFromReq(req) : null;
+      return sendJson(res, 200, {
+        setup_required: userCount === 0,
+        authed: !!user,
+        auth_required: true,
+        app_password_gate: userCount === 0 && !!APP_PASSWORD,
+        home_name: homeName,
+        user: user ? publicUser(user) : null,
+      });
+    }
+    if (pathname === '/api/auth/members' && req.method === 'GET') {
+      const members = db.prepare('SELECT * FROM users WHERE active = 1 ORDER BY id').all()
+        .map((u) => ({ id: u.id, name: u.name, hint: u.hint || '' }));
+      return sendJson(res, 200, { home_name: homeName, members, setup_required: userCount === 0 });
+    }
+    if (pathname === '/api/setup' && req.method === 'POST') {
+      if (userCount > 0) return sendJson(res, 409, { error: '这个家已经创建好了' });
+      const body = await readJson(req);
+      if (APP_PASSWORD && String(body.legacy_password || '') !== APP_PASSWORD) {
+        return sendJson(res, 403, { error: '原家庭密码不对' });
+      }
+      const home = String(body.home_name || '').trim().slice(0, 30) || '我的家';
+      const name = String(body.name || '').trim().slice(0, 20);
+      const passcode = String(body.passcode || '');
+      const hint = String(body.hint || '').trim().slice(0, 40);
+      if (!name) return sendJson(res, 400, { error: '写下管理员怎么称呼' });
+      if (!PASSCODE_RE.test(passcode)) return sendJson(res, 400, { error: '密码请用 4-6 位数字' });
+      const { salt, hash } = makePasscode(passcode);
+      const info = db.prepare(
+        `INSERT INTO users (name, role, passcode_hash, passcode_salt, hint, can_edit_items, can_manage_locations, active)
+         VALUES (?, 'admin', ?, ?, ?, 1, 1, 1)`
+      ).run(name, hash, salt, hint);
+      const id = Number(info.lastInsertRowid);
+      setSetting('home_name', home);
+      createSession(res, id);
+      const row = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+      return sendJson(res, 201, { ok: true, home_name: home, user: publicUser(row) });
+    }
     if (pathname === '/api/login' && req.method === 'POST') {
-      const { password } = await readJson(req);
-      if (!APP_PASSWORD || password === APP_PASSWORD) {
-        res.writeHead(200, {
-          'Content-Type': 'application/json',
-          'Set-Cookie': `${AUTH_COOKIE}=${authToken()}; Path=/; HttpOnly; Max-Age=${365 * 24 * 3600}; SameSite=Lax`,
-        });
-        return res.end(JSON.stringify({ ok: true }));
+      if (userCount === 0) return sendJson(res, 409, { error: '请先创建你的家', setup_required: true });
+      const body = await readJson(req);
+      const userId = Number(body.user_id || 0);
+      const passcode = String(body.passcode || '');
+      const user = db.prepare('SELECT * FROM users WHERE id = ? AND active = 1').get(userId);
+      const key = `${userId}:${req.socket.remoteAddress || ''}`;
+      const nowMs = Date.now();
+      const fail = loginFails.get(key);
+      if (fail && fail.until > nowMs) {
+        return sendJson(res, 429, { error: `试错太多次了，${Math.ceil((fail.until - nowMs) / 1000)} 秒后再试` });
       }
-      return sendJson(res, 401, { error: '密码不对' });
-    }
-    if (pathname === '/api/me') {
-      return sendJson(res, 200, { auth_required: !!APP_PASSWORD, authed: isAuthed(req) });
-    }
-    if (!isAuthed(req)) {
-      if (pathname.startsWith('/api/') || pathname.startsWith('/photos/')) {
-        return sendJson(res, 401, { error: '需要先输入家庭密码' });
+      if (!user || !checkPasscode(passcode, user.passcode_salt, user.passcode_hash)) {
+        const cur = fail && fail.until && fail.until <= nowMs ? { count: 0, until: 0 } : (fail || { count: 0, until: 0 });
+        cur.count += 1;
+        if (cur.count >= 5) { cur.count = 0; cur.until = nowMs + 30000; }
+        loginFails.set(key, cur);
+        return sendJson(res, 401, { error: '密码不对，再试试' });
       }
-      // 页面本身放行，前端会弹密码框
+      loginFails.delete(key);
+      db.prepare("UPDATE users SET last_login_at = datetime('now','localtime') WHERE id = ?").run(user.id);
+      createSession(res, user.id);
+      return sendJson(res, 200, { ok: true, home_name: homeName, user: publicUser(user) });
+    }
+    if (pathname === '/api/logout' && req.method === 'POST') {
+      const token = sessionTokenFromReq(req);
+      if (token) db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(token));
+      clearSessionCookie(res);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // ---- 其余 API 和照片都要先登录 ----
+    if (pathname.startsWith('/api/') || pathname.startsWith('/photos/')) {
+      if (userCount === 0) return sendJson(res, 401, { error: '请先创建你的家', setup_required: true });
+      const user = userFromReq(req);
+      if (!user) return sendJson(res, 401, { error: '请先选择成员并输入密码' });
+      req.user = user;
+      const ctx = reqContext.getStore();
+      if (ctx) ctx.userId = user.id;
+    }
+
+    // ---- 家庭成员管理（仅管理员） ----
+    if (pathname === '/api/users' && req.method === 'GET') {
+      if (!requireAdmin(req, res)) return;
+      const users = db.prepare('SELECT * FROM users ORDER BY id').all().map(adminUserView);
+      return sendJson(res, 200, { users });
+    }
+    if (pathname === '/api/users' && req.method === 'POST') {
+      if (!requireAdmin(req, res)) return;
+      const body = await readJson(req);
+      const name = String(body.name || '').trim().slice(0, 20);
+      const passcode = String(body.passcode || '');
+      const hint = String(body.hint || '').trim().slice(0, 40);
+      const role = body.role === 'admin' ? 'admin' : 'member';
+      if (!name) return sendJson(res, 400, { error: '写下成员怎么称呼' });
+      if (!PASSCODE_RE.test(passcode)) return sendJson(res, 400, { error: '密码请用 4-6 位数字' });
+      const dup = db.prepare('SELECT id FROM users WHERE name = ?').get(name);
+      if (dup) return sendJson(res, 409, { error: '已经有同名成员了' });
+      const { salt, hash } = makePasscode(passcode);
+      const info = db.prepare(
+        `INSERT INTO users (name, role, passcode_hash, passcode_salt, hint, can_edit_items, can_manage_locations, active)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1)`
+      ).run(
+        name, role, hash, salt, hint,
+        role === 'admin' || body.can_edit_items ? 1 : 0,
+        role === 'admin' || body.can_manage_locations ? 1 : 0
+      );
+      const row = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(info.lastInsertRowid));
+      return sendJson(res, 201, adminUserView(row));
+    }
+    const userMatch = /^\/api\/users\/(\d+)$/.exec(pathname);
+    if (userMatch && req.method === 'PATCH') {
+      if (!requireAdmin(req, res)) return;
+      const target = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(userMatch[1]));
+      if (!target) return sendJson(res, 404, { error: '没找到这位成员' });
+      const body = await readJson(req);
+      const name = body.name !== undefined ? String(body.name).trim().slice(0, 20) : target.name;
+      if (!name) return sendJson(res, 400, { error: '名字不能为空' });
+      const role = body.role !== undefined ? (body.role === 'admin' ? 'admin' : 'member') : target.role;
+      const active = body.active !== undefined ? (body.active ? 1 : 0) : target.active;
+      if (role !== 'admin' || !active) {
+        const others = db.prepare(
+          "SELECT COUNT(*) AS c FROM users WHERE role = 'admin' AND active = 1 AND id <> ?"
+        ).get(target.id).c;
+        if (others === 0) return sendJson(res, 400, { error: '至少要保留一位启用的管理员' });
+      }
+      const dup = db.prepare('SELECT id FROM users WHERE name = ? AND id <> ?').get(name, target.id);
+      if (dup) return sendJson(res, 409, { error: '已经有同名成员了' });
+      const hint = body.hint !== undefined ? String(body.hint).trim().slice(0, 40) : target.hint;
+      const passcode = body.passcode ? String(body.passcode) : '';
+      if (passcode && !PASSCODE_RE.test(passcode)) {
+        return sendJson(res, 400, { error: '密码请用 4-6 位数字' });
+      }
+      let salt = target.passcode_salt;
+      let hash = target.passcode_hash;
+      if (passcode) { const made = makePasscode(passcode); salt = made.salt; hash = made.hash; }
+      const canEdit = role === 'admin' ? 1 : (body.can_edit_items !== undefined ? (body.can_edit_items ? 1 : 0) : target.can_edit_items);
+      const canManage = role === 'admin' ? 1 : (body.can_manage_locations !== undefined ? (body.can_manage_locations ? 1 : 0) : target.can_manage_locations);
+      db.prepare(
+        `UPDATE users SET name = ?, role = ?, hint = ?, can_edit_items = ?, can_manage_locations = ?,
+         active = ?, passcode_hash = ?, passcode_salt = ?,
+         updated_at = datetime('now','localtime') WHERE id = ?`
+      ).run(name, role, hint, canEdit, canManage, active, hash, salt, target.id);
+      if (passcode || !active) dropSessionsForUser(target.id);
+      if (target.id === req.user.id && active && passcode) {
+        createSession(res, target.id);
+      } else if (target.id === req.user.id && !active) {
+        clearSessionCookie(res);
+      }
+      const row = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
+      return sendJson(res, 200, adminUserView(row));
     }
 
     // ---- API ----
@@ -541,6 +817,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/locations' && req.method === 'POST') {
+      if (!requireManageLocations(req, res)) return;
       const body = await readJson(req);
       const name = body.name;
       if (!name || !String(name).trim()) return sendJson(res, 400, { error: '位置名字不能为空' });
@@ -563,6 +840,7 @@ const server = http.createServer(async (req, res) => {
 
     const locMatch = /^\/api\/locations\/(\d+)$/.exec(pathname);
     if (locMatch && req.method === 'PATCH') {
+      if (!requireManageLocations(req, res)) return;
       const id = Number(locMatch[1]);
       const row = db.prepare('SELECT * FROM locations WHERE id = ? AND deleted_at IS NULL').get(id);
       if (!row) return sendJson(res, 404, { error: '位置不存在' });
@@ -587,6 +865,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (locMatch && req.method === 'DELETE') {
+      if (!requireManageLocations(req, res)) return;
       const id = Number(locMatch[1]);
       const row = db.prepare('SELECT * FROM locations WHERE id = ? AND deleted_at IS NULL').get(id);
       if (!row) return sendJson(res, 404, { error: '位置不存在' });
@@ -622,6 +901,9 @@ const server = http.createServer(async (req, res) => {
         rows = rows.filter((r) => tagged.has(r.id));
       }
       if (status) rows = rows.filter((r) => (r.status || 'in_place') === status);
+      if (status === 'taken_out') {
+        rows.sort((a, b) => String(b.taken_out_at || b.updated_at || '').localeCompare(String(a.taken_out_at || a.updated_at || '')));
+      }
       if (q) {
         const kw = q.toLowerCase();
         const tagMap = tagsForItems(rows.map((r) => r.id));
@@ -638,6 +920,9 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/items' && req.method === 'POST') {
       const body = await readJson(req);
+      if (Array.isArray(body.tags) && body.tags.length && !canEditItems(req.user)) {
+        return sendJson(res, 403, { error: '当前成员没有编辑物品的权限' });
+      }
       if (!body.name || !String(body.name).trim()) {
         return sendJson(res, 400, { error: '给它起个名字吧' });
       }
@@ -672,6 +957,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/tags' && req.method === 'POST') {
+      if (!requireEditItems(req, res)) return;
       const body = await readJson(req);
       const name = normalizeTagName(body.name);
       if (!name) return sendJson(res, 400, { error: '标签名不能为空' });
@@ -683,6 +969,7 @@ const server = http.createServer(async (req, res) => {
 
     const tagMatch = /^\/api\/tags\/(\d+)$/.exec(pathname);
     if (tagMatch && req.method === 'DELETE') {
+      if (!requireEditItems(req, res)) return;
       const id = Number(tagMatch[1]);
       db.prepare('DELETE FROM item_tags WHERE tag_id = ?').run(id);
       db.prepare('DELETE FROM tags WHERE id = ?').run(id);
@@ -691,6 +978,9 @@ const server = http.createServer(async (req, res) => {
 
     const itemTagsMatch = /^\/api\/items\/(\d+)\/tags$/.exec(pathname);
     if (itemTagsMatch) {
+      if (req.method === 'POST' || req.method === 'DELETE') {
+        if (!requireEditItems(req, res)) return;
+      }
       const id = Number(itemTagsMatch[1]);
       const row = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
       if (!row) return sendJson(res, 404, { error: '没找到这件东西' });
@@ -727,17 +1017,17 @@ const server = http.createServer(async (req, res) => {
         const action = body.action || 'keep';
         if (action === 'keep') {
           db.prepare(`UPDATE items SET status = 'in_place', last_confirmed_at = ${now},
-            updated_at = ${now} WHERE id = ?`).run(id);
+            taken_out_at = NULL, updated_at = ${now} WHERE id = ?`).run(id);
           logEvent('found', id, { to: row.location_id, detail: { action: 'keep' } });
         } else if (action === 'move') {
           if (!body.location_id) return sendJson(res, 400, { error: '选一个新位置' });
           const loc = requireLocation(body.location_id);
           if (!loc) return sendJson(res, 400, { error: '新位置不存在' });
           db.prepare(`UPDATE items SET status = 'in_place', location_id = ?, last_confirmed_at = ${now},
-            updated_at = ${now} WHERE id = ?`).run(loc.id, id);
+            taken_out_at = NULL, updated_at = ${now} WHERE id = ?`).run(loc.id, id);
           logEvent('moved', id, { from: row.location_id, to: loc.id, detail: { source: 'found' } });
         } else if (action === 'take_out') {
-          db.prepare(`UPDATE items SET status = 'taken_out', updated_at = ${now} WHERE id = ?`).run(id);
+          db.prepare(`UPDATE items SET status = 'taken_out', taken_out_at = ${now}, updated_at = ${now} WHERE id = ?`).run(id);
           logEvent('taken_out', id, { from: row.location_id });
         } else {
           return sendJson(res, 400, { error: '不认识的操作' });
@@ -750,7 +1040,7 @@ const server = http.createServer(async (req, res) => {
           newLocId = loc.id;
         }
         db.prepare(`UPDATE items SET status = 'in_place', location_id = ?, last_confirmed_at = ${now},
-          updated_at = ${now} WHERE id = ?`).run(newLocId, id);
+          taken_out_at = NULL, updated_at = ${now} WHERE id = ?`).run(newLocId, id);
         logEvent('returned', id, { from: row.location_id, to: newLocId });
       }
       return sendJson(res, 200, detailView(db.prepare('SELECT * FROM items WHERE id = ?').get(id)));
@@ -943,12 +1233,15 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/events' && req.method === 'GET') {
       const limit = Math.min(200, Math.max(1, parseInt(url.searchParams.get('limit') || '20', 10) || 20));
       const rows = db.prepare(
-        `SELECT e.*, i.name AS item_name FROM events e LEFT JOIN items i ON i.id = e.item_id
+        `SELECT e.*, i.name AS item_name, u.name AS user_name
+         FROM events e LEFT JOIN items i ON i.id = e.item_id LEFT JOIN users u ON u.id = e.user_id
          ORDER BY e.id DESC LIMIT ?`
       ).all(limit).map((e) => ({
         id: e.id,
         item_id: e.item_id,
         item_name: e.item_name,
+        user_id: e.user_id || null,
+        user_name: e.user_name || null,
         type: e.type,
         from_location_id: e.from_location_id,
         to_location_id: e.to_location_id,
@@ -963,6 +1256,9 @@ const server = http.createServer(async (req, res) => {
     // ---------- 物品关联（双向链接；存单向，查询时两个方向都算） ----------
     const itemLinksMatch = /^\/api\/items\/(\d+)\/links$/.exec(pathname);
     if (itemLinksMatch) {
+      if (req.method === 'POST' || req.method === 'DELETE') {
+        if (!requireEditItems(req, res)) return;
+      }
       const id = Number(itemLinksMatch[1]);
       const row = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
       if (!row) return sendJson(res, 404, { error: '没找到这件东西' });
@@ -998,11 +1294,13 @@ const server = http.createServer(async (req, res) => {
       if (!row) return sendJson(res, 404, { error: '没找到这件东西' });
       if (req.method === 'GET') return sendJson(res, 200, detailView(row));
       if (itemMatch[2] === '/restore' && req.method === 'POST') {
+        if (!requireEditItems(req, res)) return;
         db.prepare("UPDATE items SET deleted_at = NULL, updated_at = datetime('now','localtime') WHERE id = ?").run(id);
         logEvent('restored', id);
         return sendJson(res, 200, itemView(db.prepare('SELECT * FROM items WHERE id = ?').get(id)));
       }
       if (req.method === 'PATCH') {
+        if (!requireEditItems(req, res)) return;
         const body = await readJson(req);
         const name = body.name !== undefined ? String(body.name).trim() : row.name;
         if (!name) return sendJson(res, 400, { error: '名字不能为空' });
@@ -1032,12 +1330,14 @@ const server = http.createServer(async (req, res) => {
       }
       if (req.method === 'DELETE') {
         if (url.searchParams.get('permanent') === '1') {
+          if (!requireAdmin(req, res)) return;
           db.prepare('DELETE FROM item_tags WHERE item_id = ?').run(id);
           db.prepare('DELETE FROM item_links WHERE item_id = ? OR linked_item_id = ?').run(id, id);
           db.prepare('DELETE FROM events WHERE item_id = ?').run(id);
           db.prepare('DELETE FROM items WHERE id = ?').run(id);
           if (row.photo) fs.rmSync(path.join(PHOTO_DIR, row.photo), { force: true });
         } else {
+          if (!requireEditItems(req, res)) return;
           db.prepare("UPDATE items SET deleted_at = datetime('now','localtime') WHERE id = ?").run(id);
           logEvent('deleted', id);
         }
@@ -1046,6 +1346,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/export' && req.method === 'GET') {
+      if (!requireAdmin(req, res)) return;
       const zip = exportZip();
       const stamp = new Date().toISOString().slice(0, 10);
       res.writeHead(200, {
@@ -1083,7 +1384,7 @@ const server = http.createServer(async (req, res) => {
     console.error(e);
     return sendJson(res, 500, { error: e.message || '服务器出错了' });
   }
-});
+}));
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`[boot] 放哪儿了 listening on http://0.0.0.0:${PORT}  data=${DATA_DIR}` +
