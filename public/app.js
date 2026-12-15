@@ -476,44 +476,71 @@ function openLocationForm({ parentId = null, location = null, nested = false, on
   });
 }
 
-function openLocationPicker({ currentId, mode = 'pick', allowEmpty = true, onPick, onDismiss } = {}) {
+function openLocationPicker({ currentId, mode = 'pick', allowEmpty = true, onPick, onDismiss, initialRoomId } = {}) {
   const rooms = locations.filter((l) => !l.parent_id);
   const childrenOf = (room) => locations.filter((l) => l.parent_id === room.id);
   const title = mode === 'move' ? '挪到哪了？' : mode === 'return' ? '放回哪里？' : '选择位置';
-  const tick = (id) => String(currentId == null ? '' : currentId) === String(id)
-    ? `<span class="tick">${icon('check', 18)}</span>` : '';
+  const current = locById(currentId);
+  let selectedRoomId = initialRoomId != null && rooms.some((r) => String(r.id) === String(initialRoomId))
+    ? initialRoomId
+    : (current ? (current.parent_id || current.id) : (rooms[0] ? rooms[0].id : null));
+  if (rooms.length && !rooms.some((r) => String(r.id) === String(selectedRoomId))) selectedRoomId = rooms[0].id;
+  const isCurrent = (id) => String(currentId == null ? '' : currentId) === String(id);
+  const tick = (id) => isCurrent(id) ? `<span class="tick">${icon('check', 18)}</span>` : '';
+  const emptyPick = `<button class="pick-item pick-empty loc-pick-empty" type="button" data-pick="">
+      <span class="pick-ic">${icon('map-pin-off', 20)}</span>
+      <span class="pick-text2"><span>暂不指定位置</span></span>
+    </button>`;
+
+  const laneRightHtml = () => {
+    const room = rooms.find((r) => String(r.id) === String(selectedRoomId));
+    if (!room) return '';
+    const children = childrenOf(room);
+    return `<div class="lane-head">
+        <span class="lane-step">第 2 步</span>
+        <b>${esc(room.name)} 里放哪？</b>
+      </div>
+      <div class="lane-list">
+        ${children.map((child) => `
+          <button class="lane-opt${isCurrent(child.id) ? ' on' : ''}" type="button" data-pick="${child.id}">
+            ${locThumb(child)}
+            <span class="pick-text2"><span>${esc(child.name)}</span></span>
+            ${tick(child.id)}
+          </button>`).join('')}
+        ${children.length ? '' : '<div class="lane-empty">这个房间还没有柜子或抽屉，可以直接放整个房间。</div>'}
+        <button class="lane-opt lane-whole${isCurrent(room.id) ? ' on' : ''}" type="button" data-pick="${room.id}">
+          <span class="lane-opt-ic" aria-hidden="true">${icon('door-open', 20)}</span>
+          <span class="pick-text2"><span>整个房间</span><span class="lane-opt-sub">不细分到柜子 / 抽屉</span></span>
+          ${tick(room.id)}
+        </button>
+        <button class="lane-add" type="button" data-add-child="${room.id}">${icon('plus', 16)}加柜子 / 抽屉</button>
+      </div>`;
+  };
+
+  const leftLane = `<div class="lane-pane lane-left" role="region" aria-label="房间">
+      <div class="lane-head"><span class="lane-step">第 1 步</span><b>选房间</b></div>
+      <div class="lane-list">
+        ${rooms.map((room) => {
+          const on = String(room.id) === String(selectedRoomId);
+          return `<button class="lane-room${on ? ' on' : ''}" type="button" data-room="${room.id}" aria-pressed="${on ? 'true' : 'false'}"><span>${esc(room.name)}</span></button>`;
+        }).join('')}
+      </div>
+    </div>`;
+
   const body = rooms.length
-    ? `<div class="pick-list">
-        ${rooms.map((room) => `
-          <button class="pick-item" type="button" data-pick="${room.id}">
-            ${locThumb(room)}
-            <span class="pick-text2"><span>${esc(room.name)}</span></span>
-            ${tick(room.id)}
-          </button>
-          ${childrenOf(room).map((child) => `
-            <button class="pick-item child" type="button" data-pick="${child.id}">
-              ${locThumb(child)}
-              <span class="pick-text2"><span>${esc(child.name)}</span></span>
-              ${tick(child.id)}
-            </button>`).join('')}
-          <div class="pick-sub">
-            <button class="btn btn-ghost" data-add-child="${room.id}" type="button">${icon('plus', 16)}在「${esc(room.name)}」里加柜子/箱子</button>
-          </div>`).join('')}
-        ${allowEmpty ? `
-        <button class="pick-item pick-empty" type="button" data-pick="">
-          <span class="pick-ic">${icon('map-pin-off', 20)}</span>
-          <span class="pick-text2"><span>暂不指定位置</span></span>
-        </button>` : ''}
-      </div>`
+    ? `<div class="loc-lanes">
+        ${leftLane}
+        <div class="lane-pane lane-right" id="lane-right" role="region" aria-label="具体位置">
+          ${laneRightHtml()}
+        </div>
+      </div>
+      ${allowEmpty ? emptyPick : ''}`
     : emptyHtml({
         iconName: 'door-open',
         title: '还没有位置',
         desc: '先建一个房间，比如「卧室」「阳台」，以后东西就能按房间找了。',
-      }) + (allowEmpty ? `
-      <button class="pick-item pick-empty" type="button" data-pick="">
-        <span class="pick-ic">${icon('map-pin-off', 20)}</span>
-        <span class="pick-text2"><span>暂不指定位置</span></span>
-      </button>` : '');
+      }) + (allowEmpty ? emptyPick : '');
+
   openSheet({
     title,
     nested: true,
@@ -530,33 +557,62 @@ function openLocationPicker({ currentId, mode = 'pick', allowEmpty = true, onPic
       parentId: null,
       nested: true,
       onDone: (id) => onPick(id),
-      onDismiss: () => openLocationPicker({ currentId, mode, allowEmpty, onPick, onDismiss }),
+      onDismiss: () => openLocationPicker({ currentId, mode, allowEmpty, onPick, onDismiss, initialRoomId: selectedRoomId }),
     });
   });
-  sheet.querySelectorAll('[data-pick]').forEach((el) => el.addEventListener('click', async () => {
+
+  const handlePick = async (el) => {
     if (sheetBusy > 0) return;
     const value = el.dataset.pick ? Number(el.dataset.pick) : null;
     const token = Symbol('pick');
     sheet._pickToken = token;
-    sheet.querySelectorAll('[data-pick]').forEach((b) => { b.disabled = true; });
+    sheet.querySelectorAll('[data-pick], [data-room], [data-add-child]').forEach((b) => { b.disabled = true; });
     try {
       await onPick(value);
     } catch (err) {
       toastErr(err);
     } finally {
       if (sheet._pickToken === token) {
-        sheet.querySelectorAll('[data-pick]').forEach((b) => { b.disabled = false; });
+        sheet.querySelectorAll('[data-pick], [data-room], [data-add-child]').forEach((b) => { b.disabled = false; });
       }
     }
-  }));
-  sheet.querySelectorAll('[data-add-child]').forEach((el) => el.addEventListener('click', () => {
-    openLocationForm({
-      parentId: Number(el.dataset.addChild),
-      nested: true,
-      onDone: (id) => onPick(id),
-      onDismiss: () => openLocationPicker({ currentId, mode, allowEmpty, onPick, onDismiss }),
+  };
+
+  sheet.querySelectorAll('.lane-room').forEach((el) => el.addEventListener('click', () => {
+    if (sheetBusy > 0) return;
+    const id = Number(el.dataset.room);
+    if (String(id) === String(selectedRoomId)) return;
+    selectedRoomId = id;
+    sheet.querySelectorAll('.lane-room').forEach((b) => {
+      const on = String(b.dataset.room) === String(selectedRoomId);
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
+    const right = $('#lane-right');
+    if (right) {
+      right.innerHTML = laneRightHtml();
+      const list = right.querySelector('.lane-list');
+      if (list) list.scrollTop = 0;
+    }
   }));
+
+  const rightPane = $('#lane-right');
+  if (rightPane) {
+    rightPane.addEventListener('click', (e) => {
+      const pickEl = e.target.closest('[data-pick]');
+      if (pickEl) { handlePick(pickEl); return; }
+      const addEl = e.target.closest('[data-add-child]');
+      if (addEl) {
+        openLocationForm({
+          parentId: Number(addEl.dataset.addChild),
+          nested: true,
+          onDone: (id) => onPick(id),
+          onDismiss: () => openLocationPicker({ currentId, mode, allowEmpty, onPick, onDismiss, initialRoomId: selectedRoomId }),
+        });
+      }
+    });
+  }
+  sheet.querySelectorAll('.pick-empty[data-pick]').forEach((el) => el.addEventListener('click', () => handlePick(el)));
 }
 
 /* ---------------- 物品列表 ---------------- */

@@ -426,3 +426,27 @@ Playwright 390/360/320：默认首页 2 个动作按钮、无列表/无空态/�
 
 - 无「全部物品」浏览入口；未定位置且无标签物品只能搜索。
 - 首页不再有旧空库引导；空库与有数据默认首页外观一致。
+
+---
+
+## 第 12 块：位置选择器双栏泳道（2026-12-15）
+
+状态：**完成**
+
+### 改动
+
+- `public/app.js` 重写 `openLocationPicker()`：左栏房间（第 1 步）→ 右栏该房间的柜子/抽屉、整个房间（第 2 步）、加柜子/抽屉；两栏独立滚动；「暂不指定位置」在两栏下方。自动预选当前房间/子位置；建子位置或新房间取消回原房间、保存直接选中；保留 `onPick`/`onDismiss` 语义。
+- `public/index.html`：新增 `.loc-lanes / .lane-*` 样式，删除旧 `.pick-item.child`、`.pick-sub`；保留 `.pick-item` 给关联选择器使用。
+- 文档/截图：新增 `screenshots/11-location-picker.png`；README、REPORT、LEDGER 更新。
+
+### 证据
+
+```
+picker_new.py（Playwright 390×844，独立演示库）→ 37 PASS / 0 FAIL / 0 pageerror
+空库位置选择：还没有位置 + 暂不指定位置 + 新房间 → 建房间 → 加柜子 → 保存物品 → 通过
+320/360/390：无横向溢出；lane-room 48px、lane-opt ≥54px、lane-add 44px、pick-empty 58px
+```
+
+### 未验证 / 已知
+
+- 右栏一次只显示一个房间；长名称在 320px 下换行。
