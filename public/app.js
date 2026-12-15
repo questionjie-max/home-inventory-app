@@ -146,7 +146,7 @@ function pushSheetHistory() {
   } catch { sheetHistory = false; }
 }
 
-function openSheet({ title, html, foot = '', guard = null, onDismiss = null, nested = false, dismissLabel = null, scrollTop = 0 }) {
+function openSheet({ title, html, foot = '', guard = null, onDismiss = null, nested = false, dismissLabel = null, scrollTop = 0, bodyClass = '' }) {
   if (!sheetOpen) {
     lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     pushSheetHistory();
@@ -166,7 +166,7 @@ function openSheet({ title, html, foot = '', guard = null, onDismiss = null, nes
       <h2 id="sheet-title">${title}</h2>
       ${nested ? '' : closeBtn}
     </div>
-    <div class="sheet-body" id="sheet-body">${html}</div>
+    <div class="sheet-body${bodyClass ? ' ' + bodyClass : ''}" id="sheet-body">${html}</div>
     ${foot ? `<div class="sheet-foot">${foot}</div>` : ''}`;
   sheet.setAttribute('aria-labelledby', 'sheet-title');
   sheet.setAttribute('aria-modal', 'true');
@@ -481,60 +481,63 @@ function openLocationPicker({ currentId, mode = 'pick', allowEmpty = true, onPic
   const childrenOf = (room) => locations.filter((l) => l.parent_id === room.id);
   const title = mode === 'move' ? '挪到哪了？' : mode === 'return' ? '放回哪里？' : '选择位置';
   const current = locById(currentId);
-  let selectedRoomId = initialRoomId != null && rooms.some((r) => String(r.id) === String(initialRoomId))
-    ? initialRoomId
-    : (current ? (current.parent_id || current.id) : (rooms[0] ? rooms[0].id : null));
-  if (rooms.length && !rooms.some((r) => String(r.id) === String(selectedRoomId))) selectedRoomId = rooms[0].id;
+  let selectedRoomId = null;
+  if (initialRoomId != null && rooms.some((r) => String(r.id) === String(initialRoomId))) {
+    selectedRoomId = initialRoomId;
+  } else if (current) {
+    selectedRoomId = current.parent_id || current.id;
+  }
   const isCurrent = (id) => String(currentId == null ? '' : currentId) === String(id);
   const tick = (id) => isCurrent(id) ? `<span class="tick">${icon('check', 18)}</span>` : '';
-  const emptyPick = `<button class="pick-item pick-empty loc-pick-empty" type="button" data-pick="">
+  const emptyPick = `<button class="picker-skip pick-empty" type="button" data-pick="">
       <span class="pick-ic">${icon('map-pin-off', 20)}</span>
       <span class="pick-text2"><span>暂不指定位置</span></span>
     </button>`;
 
-  const laneRightHtml = () => {
-    const room = rooms.find((r) => String(r.id) === String(selectedRoomId));
-    if (!room) return '';
+  const roomRow = (room) => {
+    const on = String(room.id) === String(selectedRoomId);
+    return `<button class="finder-row finder-room${on ? ' on' : ''}" type="button" data-room="${room.id}" aria-pressed="${on ? 'true' : 'false'}"${on ? ' aria-controls="finder-right"' : ''}>
+        ${locThumb(room)}
+        <span class="finder-name">${esc(room.name)}</span>
+        <span class="finder-chev" aria-hidden="true">${icon('chevron-right', 16)}</span>
+      </button>`;
+  };
+
+  const rightHtml = (room) => {
     const children = childrenOf(room);
-    return `<div class="lane-head">
-        <span class="lane-step">第 2 步</span>
-        <b>${esc(room.name)} 里放哪？</b>
-      </div>
-      <div class="lane-list">
+    return `<div class="finder-head"><b>${esc(room.name)}</b> 里的位置</div>
+      <div class="finder-list">
         ${children.map((child) => `
-          <button class="lane-opt${isCurrent(child.id) ? ' on' : ''}" type="button" data-pick="${child.id}">
+          <button class="finder-row finder-opt${isCurrent(child.id) ? ' on' : ''}" type="button" data-pick="${child.id}">
             ${locThumb(child)}
-            <span class="pick-text2"><span>${esc(child.name)}</span></span>
+            <span class="finder-text"><span>${esc(child.name)}</span></span>
             ${tick(child.id)}
           </button>`).join('')}
-        ${children.length ? '' : '<div class="lane-empty">这个房间还没有柜子或抽屉，可以直接放整个房间。</div>'}
-        <button class="lane-opt lane-whole${isCurrent(room.id) ? ' on' : ''}" type="button" data-pick="${room.id}">
-          <span class="lane-opt-ic" aria-hidden="true">${icon('door-open', 20)}</span>
-          <span class="pick-text2"><span>整个房间</span><span class="lane-opt-sub">不细分到柜子 / 抽屉</span></span>
+        ${children.length ? '' : '<div class="finder-empty">这个房间还没有柜子或抽屉，可以直接放整个房间。</div>'}
+        <button class="finder-row finder-opt${isCurrent(room.id) ? ' on' : ''}" type="button" data-pick="${room.id}">
+          <span class="finder-ic" aria-hidden="true">${icon('door-open', 18)}</span>
+          <span class="finder-text"><span>整个房间</span><span class="finder-sub">不细分到柜子 / 抽屉</span></span>
           ${tick(room.id)}
         </button>
-        <button class="lane-add" type="button" data-add-child="${room.id}">${icon('plus', 16)}加柜子 / 抽屉</button>
+        <button class="finder-action" type="button" data-add-child="${room.id}">${icon('plus', 16)}加柜子 / 抽屉</button>
       </div>`;
   };
 
-  const leftLane = `<div class="lane-pane lane-left" role="region" aria-label="房间">
-      <div class="lane-head"><span class="lane-step">第 1 步</span><b>选房间</b></div>
-      <div class="lane-list">
-        ${rooms.map((room) => {
-          const on = String(room.id) === String(selectedRoomId);
-          return `<button class="lane-room${on ? ' on' : ''}" type="button" data-room="${room.id}" aria-pressed="${on ? 'true' : 'false'}"><span>${esc(room.name)}</span></button>`;
-        }).join('')}
+  const selectedRoom = selectedRoomId == null ? null : rooms.find((r) => String(r.id) === String(selectedRoomId));
+  const finderHtml = `<div class="loc-finder${selectedRoom ? ' two' : ''}" id="loc-finder">
+      <div class="finder-col finder-left" role="region" aria-label="房间">
+        <div class="finder-head">房间</div>
+        <div class="finder-list">
+          ${rooms.map(roomRow).join('')}
+        </div>
+      </div>
+      <div class="finder-col finder-right" id="finder-right" role="region" aria-label="具体位置"${selectedRoom ? '' : ' hidden'}>
+        ${selectedRoom ? rightHtml(selectedRoom) : ''}
       </div>
     </div>`;
 
   const body = rooms.length
-    ? `<div class="loc-lanes">
-        ${leftLane}
-        <div class="lane-pane lane-right" id="lane-right" role="region" aria-label="具体位置">
-          ${laneRightHtml()}
-        </div>
-      </div>
-      ${allowEmpty ? emptyPick : ''}`
+    ? `${finderHtml}${allowEmpty ? emptyPick : ''}`
     : emptyHtml({
         iconName: 'door-open',
         title: '还没有位置',
@@ -547,6 +550,7 @@ function openLocationPicker({ currentId, mode = 'pick', allowEmpty = true, onPic
     dismissLabel: '返回上一步',
     onDismiss: onDismiss || null,
     html: body,
+    bodyClass: rooms.length ? 'picker-body' : '',
     foot: `
       <button class="btn btn-ghost" id="pick-cancel" type="button">取消</button>
       <button class="btn btn-outline" id="pick-new-room" type="button">${icon('plus', 16)}新房间</button>`,
@@ -578,29 +582,35 @@ function openLocationPicker({ currentId, mode = 'pick', allowEmpty = true, onPic
     }
   };
 
-  sheet.querySelectorAll('.lane-room').forEach((el) => el.addEventListener('click', () => {
-    if (sheetBusy > 0) return;
-    const id = Number(el.dataset.room);
-    if (String(id) === String(selectedRoomId)) return;
-    selectedRoomId = id;
-    sheet.querySelectorAll('.lane-room').forEach((b) => {
-      const on = String(b.dataset.room) === String(selectedRoomId);
-      b.classList.toggle('on', on);
-      b.setAttribute('aria-pressed', on ? 'true' : 'false');
-    });
-    const right = $('#lane-right');
-    if (right) {
-      right.innerHTML = laneRightHtml();
-      const list = right.querySelector('.lane-list');
-      if (list) list.scrollTop = 0;
-    }
-  }));
-
-  const rightPane = $('#lane-right');
-  if (rightPane) {
-    rightPane.addEventListener('click', (e) => {
+  const finder = $('#loc-finder');
+  if (finder) {
+    finder.addEventListener('click', (e) => {
+      if (sheetBusy > 0) return;
       const pickEl = e.target.closest('[data-pick]');
       if (pickEl) { handlePick(pickEl); return; }
+      const roomEl = e.target.closest('.finder-room');
+      if (roomEl) {
+        const id = Number(roomEl.dataset.room);
+        if (String(id) === String(selectedRoomId)) return;
+        const room = rooms.find((r) => String(r.id) === String(id));
+        if (!room) return;
+        selectedRoomId = id;
+        finder.classList.add('two');
+        finder.querySelectorAll('.finder-room').forEach((b) => {
+          const on = String(b.dataset.room) === String(selectedRoomId);
+          b.classList.toggle('on', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+          if (on) b.setAttribute('aria-controls', 'finder-right'); else b.removeAttribute('aria-controls');
+        });
+        const right = $('#finder-right');
+        if (right) {
+          right.hidden = false;
+          right.innerHTML = rightHtml(room);
+          const list = right.querySelector('.finder-list');
+          if (list) list.scrollTop = 0;
+        }
+        return;
+      }
       const addEl = e.target.closest('[data-add-child]');
       if (addEl) {
         openLocationForm({

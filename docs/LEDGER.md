@@ -450,3 +450,30 @@ picker_new.py（Playwright 390×844，独立演示库）→ 37 PASS / 0 FAIL / 0
 ### 未验证 / 已知
 
 - 右栏一次只显示一个房间；长名称在 320px 下换行。
+
+
+---
+
+## 第 13 块：位置选择器改为 Finder 式分栏（2026-12-15）
+
+状态：**完成**
+
+### 改动
+
+- `public/app.js`：`openSheet()` 新增可选 `bodyClass`；重写 `openLocationPicker()` 为分栏：左栏房间整行（蓝底选中 + 箭头），右栏该房间子位置/整个房间/加子位置；新建时初始单栏、选房间展开右栏，已有位置直接两栏并预选/打勾；保留空位置、新房间、嵌套取消与 `onPick` 语义。
+- `public/index.html`：删除 `.loc-lanes / .lane-*`，新增 `.sheet-body.picker-body`、`.loc-finder / .finder-col / .finder-row / .finder-head / .finder-action / .picker-skip` 等全出血分栏样式；`.pick-item` 仍留给关联选择器。
+- 文档/截图：重新生成 `screenshots/11-location-picker.png`；README、REPORT、LEDGER 更新。
+
+### 证据
+
+```
+picker_new.py（Playwright 390×844 + 360/320，独立演示库）→ 49 PASS / 0 FAIL / 0 pageerror
+e2e_new.py（录入/详情/挪动/放回回归，独立演示库）→ 54 PASS / 0 FAIL
+empty_picker.py（空库位置选择）→ 6 PASS / 0 FAIL
+320/360/390：无横向溢出；320 两栏 128/192px；行高 ≥48px
+```
+
+### 未验证 / 已知
+
+- 单栏初始态房间少时下方留白较多。
+- 320px 下较长名称换行/省略，未做额外缩写。
