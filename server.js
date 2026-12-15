@@ -756,19 +756,88 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, detailView(db.prepare('SELECT * FROM items WHERE id = ?').get(id)));
     }
 
-    // ---------- 图谱：物品 / 位置 / 标签 + 三类边 ----------
+    // ---------- 图谱：物品关联 / 存放位置 / 兼容旧的混合视图 ----------
     if (pathname === '/api/graph' && req.method === 'GET') {
       const full = url.searchParams.get('full') === '1';
+      const viewParam = url.searchParams.get('view') || 'all';
+      const view = viewParam === 'links' || viewParam === 'storage' ? viewParam : 'all';
       const items = db.prepare(
         'SELECT id, name, location_id, status FROM items WHERE deleted_at IS NULL ORDER BY id'
       ).all();
       const locations = activeLocations();
+      const locationIds = new Set(locations.map((l) => l.id));
+      const itemIds = new Set(items.map((i) => i.id));
       const tags = db.prepare('SELECT id, name FROM tags ORDER BY name').all();
-      const links = db.prepare('SELECT item_id, linked_item_id FROM item_links').all();
       const itemTags = db.prepare('SELECT item_id, tag_id FROM item_tags').all();
 
+      // 只保留两端都还在的物品关联，并去重（双向只画一条）
+      const linkPairs = [];
+      const seenLinks = new Set();
+      for (const l of db.prepare('SELECT item_id, linked_item_id FROM item_links').all()) {
+        if (!itemIds.has(l.item_id) || !itemIds.has(l.linked_item_id)) continue;
+        const key = [l.item_id, l.linked_item_id].sort((a, b) => a - b).join('-');
+        if (seenLinks.has(key)) continue;
+        seenLinks.add(key);
+        linkPairs.push(l);
+      }
+
+      // 视图一：只看物品与物品之间的关联
+      if (view === 'links') {
+        const linkedIds = new Set();
+        for (const l of linkPairs) { linkedIds.add(l.item_id); linkedIds.add(l.linked_item_id); }
+        const shown = items.filter((i) => linkedIds.has(i.id));
+        const nodes = shown.map((i) => ({
+          id: `item:${i.id}`, kind: 'item', label: i.name, item_id: i.id, status: i.status,
+        }));
+        const edges = linkPairs.map((l) => ({
+          source: `item:${l.item_id}`, target: `item:${l.linked_item_id}`, type: 'linked',
+        }));
+        return sendJson(res, 200, {
+          view, nodes, edges,
+          total_items: items.length,
+          shown_items: shown.length,
+          link_count: edges.length,
+          truncated: false,
+          threshold: 300,
+        });
+      }
+
+      // 视图二：存放空间（房间 → 柜子/箱子）+ 每个空间里的物品
+      if (view === 'storage') {
+        const located = items.filter((i) => i.location_id && locationIds.has(Number(i.location_id)));
+        const nodes = [];
+        const edges = [];
+        for (const l of locations) {
+          nodes.push({
+            id: `loc:${l.id}`, kind: l.parent_id ? 'sublocation' : 'room', label: l.name,
+            location_id: l.id,
+          });
+        }
+        // 房间 → 子位置的层级边，让“哪个柜子属于哪个房间”可见
+        for (const l of locations) {
+          if (l.parent_id && locationIds.has(l.parent_id)) {
+            edges.push({ source: `loc:${l.parent_id}`, target: `loc:${l.id}`, type: 'contains' });
+          }
+        }
+        for (const i of located) {
+          nodes.push({ id: `item:${i.id}`, kind: 'item', label: i.name, item_id: i.id, status: i.status });
+          edges.push({ source: `item:${i.id}`, target: `loc:${i.location_id}`, type: 'stored' });
+        }
+        return sendJson(res, 200, {
+          view, nodes, edges,
+          total_items: items.length,
+          shown_items: located.length,
+          location_count: locations.length,
+          unlocated_items: items.length - located.length,
+          link_count: 0,
+          truncated: false,
+          threshold: 300,
+        });
+      }
+
+      // 兼容旧调用：混合视图（物品 / 位置 / 标签 + 三类边）
       const linkedIds = new Set();
-      for (const l of links) { linkedIds.add(l.item_id); linkedIds.add(l.linked_item_id); }
+      for (const l of linkPairs) { linkedIds.add(l.item_id); linkedIds.add(l.linked_item_id); }
       const truncated = items.length > 300 && !full;
       const shown = truncated ? items.filter((i) => linkedIds.has(i.id)) : items;
       const shownIds = new Set(shown.map((i) => i.id));
@@ -791,17 +860,13 @@ const server = http.createServer(async (req, res) => {
       for (const it of itemTags) {
         if (shownIds.has(it.item_id)) edges.push({ source: `item:${it.item_id}`, target: `tag:${it.tag_id}` });
       }
-      const seen = new Set();
-      for (const l of links) {
+      for (const l of linkPairs) {
         if (!shownIds.has(l.item_id) || !shownIds.has(l.linked_item_id)) continue;
-        const key = [l.item_id, l.linked_item_id].sort((a, b) => a - b).join('-');
-        if (seen.has(key)) continue;
-        seen.add(key);
         edges.push({ source: `item:${l.item_id}`, target: `item:${l.linked_item_id}` });
       }
-      const locationIds = new Set(locations.map((l) => l.id));
       const tagIds = new Set(tags.map((t) => t.id));
       return sendJson(res, 200, {
+        view: 'all',
         nodes,
         edges: edges.filter((e) => {
           const ok = (id) => id.startsWith('item:')

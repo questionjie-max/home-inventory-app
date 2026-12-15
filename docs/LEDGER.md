@@ -360,3 +360,41 @@ e2e3.py（空库五页空状态、焦点陷阱/inert/Esc、空库建房间、断
 - 暂缓项见 REPORT 本轮章节（撤销 snackbar、图谱深度重写、分页/缩略图、流式 ZIP、深色模式等）。
 
 ---
+
+---
+
+## 第 10 块：关系图双视图（2026-12-15）
+
+状态：**完成**
+
+### 改动
+
+- `GET /api/graph` 新增 `view=links|storage`：
+  - `links` 只返回有关联的物品与去重物品—物品边，附 `link_count`。
+  - `storage` 返回有效位置 + 已定位置物品，增加 `房间→子位置` 的 `contains` 边与 `物品→位置` 的 `stored` 边，附 `location_count`/`unlocated_items`。
+  - 不传 `view` 保留旧混合视图（含标签、300 件降级），向后兼容。
+- `public/app.js` 图谱页增加「物品关联 / 存放位置」切换（44px、`aria-pressed`），分别渲染图例、图注、canvas `aria-label` 与空状态；默认物品关联。
+- `public/graph.js` 支持 `labelItems` 选项；`contains` 层级边用虚线、`stored` 边用浅橙色实线。
+- `public/index.html` 新增 `.graph-view` 分段控件样式，图谱容器高度为新增切换条留出空间。
+- README / REPORT 更新；截图 `08-graph.png` 改为存放位置视图，新增 `10-graph-links.png`。
+
+### 证据
+
+```
+GET /api/graph?view=links   → shown_items 4, link_count 2, nodes 4, edges 2
+GET /api/graph?view=storage → shown_items 8, location_count 10, unlocated_items 0, nodes 18, edges 13
+                              contains 5 + stored 8
+GET /api/graph              → nodes 27, edges 21（兼容旧混合视图）
+```
+
+Playwright 390×844：
+
+- 两个模式按钮 44px，默认物品关联；图注「2 条关联 · 4 件物品」，图例仅物品。
+- 切存放位置后图注「8 件物品 · 10 个存放空间」，图例物品/房间/柜子，aria 含 5 房间/5 柜子；可切回。
+- 物品节点打开详情；存放位置视图点「玄关」→「玄关 里有 1 件」+ 位置筛选条；无 pageerror。
+- 空库两种视图空状态与跳转按钮正常。
+
+### 未验证 / 已知
+
+- 存放位置视图不做 300 件降级，超大库布局可能变慢。
+- 未定位置物品不入图，只提示数量；旧混合视图仅保留 API 兼容，页面不再展示标签节点。

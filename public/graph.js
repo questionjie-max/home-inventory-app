@@ -1,7 +1,7 @@
 'use strict';
 /*
  * 图谱页：原生 canvas 力导向布局，零第三方依赖。
- * 三类节点：物品（蓝）、位置（橙：房间/子位置）、标签（绿）。
+ * 支持两种视图：物品关联（物品—物品）、存放位置（房间/柜子—物品 + 房间→柜子层级）。
  * 支持拖动节点、拖动画布平移、滚轮/双指/按钮缩放、点节点跳转。
  */
 (function () {
@@ -24,7 +24,7 @@
     const byId = new Map(nodes.map((n) => [n.id, n]));
     const edges = data.edges.filter((e) => byId.has(e.source) && byId.has(e.target));
     for (const e of edges) { byId.get(e.source).degree++; byId.get(e.target).degree++; }
-    const showAllItemLabels = (data.shown_items || nodes.length) <= 40;
+    const showAllItemLabels = opts.labelItems || (data.shown_items || nodes.length) <= 40;
 
     const W = () => canvas.clientWidth || 360;
     const H = () => canvas.clientHeight || 480;
@@ -112,6 +112,9 @@
     }
 
     function edgeColor(e) {
+      if (e.type === 'contains') return 'rgba(217,119,6,0.55)';
+      if (e.type === 'stored') return 'rgba(245,158,11,0.3)';
+      if (e.type === 'linked') return 'rgba(100,116,139,0.6)';
       const a = byId.get(e.source);
       const b = byId.get(e.target);
       const kinds = [a.kind, b.kind];
@@ -136,10 +139,13 @@
         const pb = screenPos(b);
         ctx.beginPath();
         ctx.strokeStyle = edgeColor(e);
+        // 房间→柜子的层级边用虚线，物品→空间的边用实线
+        ctx.setLineDash(e.type === 'contains' ? [5, 4] : []);
         ctx.moveTo(pa.x, pa.y);
         ctx.lineTo(pb.x, pb.y);
         ctx.stroke();
       }
+      ctx.setLineDash([]);
 
       // 节点
       for (const node of nodes) {

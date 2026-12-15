@@ -10,6 +10,7 @@ let allTags = [];
 let currentTab = 'items';
 let activeFilter = null; // { type:'location'|'tag', id, label }
 let graphCtl = null;
+let graphView = 'links'; // links = 物品与物品；storage = 存放空间与物品
 
 // 弹层 / 历史 / 请求状态
 let sheetOpen = false;
@@ -815,52 +816,80 @@ function handleGraphNode(node) {
   }
 }
 
-async function renderGraphPage(showAll = false, token = ++renderSeq) {
+async function renderGraphPage(view = graphView, showAll = false, token = ++renderSeq) {
+  graphView = view === 'storage' ? 'storage' : 'links';
   stopGraph();
   setBusy(true);
   main.setAttribute('aria-busy', 'true');
+  const header = `
+    <button class="back-row" id="back-more" type="button">${icon('arrow-left', 18)}更多</button>
+    <div class="graph-view" role="group" aria-label="关系图类型">
+      <button class="graph-view-btn${graphView === 'links' ? ' active' : ''}" type="button"
+        data-graph-view="links" aria-pressed="${graphView === 'links'}">${icon('link-2', 18)}物品关联</button>
+      <button class="graph-view-btn${graphView === 'storage' ? ' active' : ''}" type="button"
+        data-graph-view="storage" aria-pressed="${graphView === 'storage'}">${icon('map-pin', 18)}存放位置</button>
+    </div>`;
+  const bindChrome = () => {
+    $('#back-more').addEventListener('click', backToMore);
+    main.querySelectorAll('[data-graph-view]').forEach((el) => el.addEventListener('click', () => {
+      if (el.dataset.graphView === graphView) return;
+      renderGraphPage(el.dataset.graphView);
+    }));
+  };
   try {
     let data;
     try {
-      data = await api('/api/graph' + (showAll ? '?full=1' : ''));
+      data = await api('/api/graph?' + new URLSearchParams({ view: graphView, ...(showAll ? { full: '1' } : {}) }).toString());
     } catch (e) {
       if (token !== renderSeq) return;
-      main.innerHTML = `<button class="back-row" id="back-more" type="button">${icon('arrow-left', 18)}更多</button>` +
-        emptyHtml({
-          iconName: 'triangle-alert',
-          title: '关系图没加载出来',
-          desc: esc(e.message),
-          actions: `<button class="btn btn-primary" id="graph-retry" type="button">重试</button>`,
-        });
-      $('#back-more').addEventListener('click', backToMore);
-      $('#graph-retry').addEventListener('click', () => renderGraphPage(showAll));
+      main.innerHTML = header + emptyHtml({
+        iconName: 'triangle-alert',
+        title: '关系图没加载出来',
+        desc: esc(e.message),
+        actions: `<button class="btn btn-primary" id="graph-retry" type="button">重试</button>`,
+      });
+      bindChrome();
+      $('#graph-retry').addEventListener('click', () => renderGraphPage(graphView));
       return;
     }
     if (token !== renderSeq) return;
 
     if (!data.nodes.length) {
-      main.innerHTML = `<button class="back-row" id="back-more" type="button">${icon('arrow-left', 18)}更多</button>` +
-        emptyHtml({
-          iconName: 'network',
-          title: '还没有可展示的关系',
-          desc: '先记一件物品并选个位置，关系图会慢慢长出来。',
-          actions: `<button class="btn btn-primary" id="graph-add" type="button">${icon('plus', 18)}记一件</button>`,
-        });
-      $('#back-more').addEventListener('click', backToMore);
-      $('#graph-add').addEventListener('click', () => openAdd());
+      const isLinks = graphView === 'links';
+      main.innerHTML = header + emptyHtml({
+        iconName: isLinks ? 'link-2' : 'map-pin',
+        title: isLinks ? '还没有物品之间的关联' : '还没有存放关系',
+        desc: isLinks
+          ? '在物品详情里点「关联一件」，相关的物品就会连起来。'
+          : '先建一个房间，把物品放进去，这里就能看到每个空间放了什么。',
+        actions: isLinks
+          ? `<button class="btn btn-primary" id="graph-go-items" type="button">去找一件物品</button>
+             <button class="btn btn-ghost" id="graph-add" type="button">${icon('plus', 18)}记一件</button>`
+          : `<button class="btn btn-primary" id="graph-go-locations" type="button">去建位置</button>
+             <button class="btn btn-ghost" id="graph-add" type="button">${icon('plus', 18)}记一件</button>`,
+      });
+      bindChrome();
+      const goItems = $('#graph-go-items');
+      if (goItems) goItems.addEventListener('click', () => switchTab('items', { clearSearch: true }));
+      const goLocations = $('#graph-go-locations');
+      if (goLocations) goLocations.addEventListener('click', () => switchTab('locations'));
+      const addBtn = $('#graph-add');
+      if (addBtn) addBtn.addEventListener('click', () => openAdd());
       return;
     }
 
+    const isLinks = graphView === 'links';
     const itemCount = data.nodes.filter((n) => n.kind === 'item').length;
     const roomCount = data.nodes.filter((n) => n.kind === 'room').length;
     const subCount = data.nodes.filter((n) => n.kind === 'sublocation').length;
-    const tagCount = data.nodes.filter((n) => n.kind === 'tag').length;
     const hasOut = data.nodes.some((n) => n.kind === 'item' && n.status === 'taken_out');
+    const ariaLabel = isLinks
+      ? `物品关联图：${itemCount} 件物品、${data.link_count || 0} 条关联`
+      : `存放位置关系图：${roomCount} 个房间、${subCount} 个柜子、${itemCount} 件物品`;
 
-    main.innerHTML = `
-      <button class="back-row" id="back-more" type="button">${icon('arrow-left', 18)}更多</button>
+    main.innerHTML = header + `
       <div class="graph-wrap">
-        <canvas id="graph-canvas" role="img" aria-label="关系图谱：${itemCount} 件物品、${roomCount} 个房间、${subCount} 个柜子、${tagCount} 个标签"></canvas>
+        <canvas id="graph-canvas" role="img" aria-label="${ariaLabel}"></canvas>
         <div class="graph-tools">
           <button id="graph-zoom-in" type="button" title="放大" aria-label="放大图谱">${icon('zoom-in', 20)}</button>
           <button id="graph-zoom-out" type="button" title="缩小" aria-label="缩小图谱">${icon('zoom-out', 20)}</button>
@@ -868,29 +897,29 @@ async function renderGraphPage(showAll = false, token = ++renderSeq) {
         </div>
         <div class="graph-legend">
           <span><i class="dot item"></i>物品</span>
-          <span><i class="dot room"></i>房间</span>
-          <span><i class="dot sub"></i>柜子</span>
-          <span><i class="dot tag"></i>标签</span>
+          ${isLinks ? '' : '<span><i class="dot room"></i>房间</span><span><i class="dot sub"></i>柜子</span>'}
           ${hasOut ? '<span><i class="dot out"></i>已拿出</span>' : ''}
         </div>
         <div class="graph-note" id="graph-note">加载中…</div>
       </div>`;
 
     const canvas = $('#graph-canvas');
-    graphCtl = window.drawGraph(canvas, data, { onNodeClick: handleGraphNode });
+    graphCtl = window.drawGraph(canvas, data, {
+      onNodeClick: handleGraphNode,
+      labelItems: !isLinks && data.shown_items <= 80,
+    });
     window.__graph = graphCtl;
     $('#graph-zoom-in').addEventListener('click', () => graphCtl && graphCtl.zoomIn());
     $('#graph-zoom-out').addEventListener('click', () => graphCtl && graphCtl.zoomOut());
     $('#graph-reset').addEventListener('click', () => graphCtl && graphCtl.reset());
-    $('#back-more').addEventListener('click', backToMore);
+    bindChrome();
     const note = $('#graph-note');
-    if (data.truncated) {
-      note.innerHTML = data.shown_items === 0
-        ? `共 ${data.total_items} 件，暂无关联物品 <button class="link-btn" id="graph-show-all" type="button">显示全部</button>`
-        : `共 ${data.total_items} 件，只显示有关联的 ${data.shown_items} 件 <button class="link-btn" id="graph-show-all" type="button">显示全部</button>`;
-      $('#graph-show-all').addEventListener('click', () => renderGraphPage(true));
+    if (isLinks) {
+      note.textContent = `${data.link_count || 0} 条关联 · ${itemCount} 件物品 · 点节点查看，拖动整理`;
     } else {
-      note.textContent = `${data.total_items} 件物品 · 点节点查看，拖动整理`;
+      const unlocated = data.unlocated_items || 0;
+      note.textContent = `${itemCount} 件物品 · ${data.location_count || 0} 个存放空间` +
+        (unlocated ? ` · ${unlocated} 件未定位置未显示` : '') + ' · 点节点查看，拖动整理';
     }
   } finally {
     setBusy(false);
@@ -1155,7 +1184,7 @@ async function render() {
     if (currentTab === 'locations') renderLocations();
     else if (currentTab === 'tags') renderTags();
     else if (currentTab === 'stats') await renderStats(token);
-    else if (currentTab === 'graph') await renderGraphPage(false, token);
+    else if (currentTab === 'graph') await renderGraphPage(graphView, false, token);
     else if (currentTab === 'more') await renderMore(token);
     else await renderItems(token);
   } catch (e) {
