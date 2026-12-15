@@ -327,7 +327,7 @@ UI（Playwright 390×844）：
 ### 改动
 
 - **图标**：新增 `public/icons.js`（Lucide v0.469.0，61 个图标路径 + `window.icon()` 内联 SVG）、`public/icons/LICENSE-lucide.txt`、`THIRD_PARTY_NOTICES.md`；新增 `public/icons/icon-180/192/512/maskable-512.png` 并替换 `public/icon.svg`（Lucide `package-search`）；`manifest.json` 更新；`server.js` 的 `seedDemo()` 占位图改为 Lucide 线条 SVG（5 个位置图 + 8 个物品图，无 emoji）；全站去掉 emoji/字符图标。
-- **导航**：6 页签改为 5 页签（找东西/位置/标签/统计/更多），图谱/回收站/导出备份收进「更多」；旧深链 `?tab=graph`、`?tab=trash` 保留；非列表页隐藏悬浮「记一件」。
+- **导航**：6 页签改为 5 页签（找东西/存放位置/标签/统计/更多），图谱/回收站/导出备份收进「更多」；旧深链 `?tab=graph`、`?tab=trash` 保留；非列表页隐藏悬浮「记一件」。
 - **搜索/筛选**：单一 `activeFilter`；全局搜索清筛选；回收站内搜索；可移除筛选条；无结果空状态（记下「X」/清除搜索）；位置筛选含子位置；筛选/搜索同步 URL。
 - **弹层**：flex 壳（头/滚动体/底栏）；嵌套返回保留完整草稿；顶层脏关闭确认；请求中阻断关闭；忙碌态与防连点；详情首屏 CTA；找到/放回选项卡片化；编辑默认折叠、价格/名称内联校验；未定位置分支文案与推荐项。
 - **历史/URL**：顶层弹层与页签切换 `pushState`，`popstate` 处理；搜索 `replaceState`；`?tab=`/`?q=`/`#add` 深链；未知 tab 回退；返回「更多」优先历史回退。
