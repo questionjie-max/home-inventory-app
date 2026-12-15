@@ -398,3 +398,31 @@ Playwright 390×844：
 
 - 存放位置视图不做 300 件降级，超大库布局可能变慢。
 - 未定位置物品不入图，只提示数量；旧混合视图仅保留 API 兼容，页面不再展示标签节点。
+
+---
+
+## 第 11 块：首页三入口改版（2026-12-15）
+
+状态：**完成**
+
+### 改动
+
+- 用户确认：首页默认不显示物品列表，只有三个大入口——顶部大搜索框（placeholder「找东西它在哪？」）、大按钮「记一件」、大按钮「存放位置」；输入关键词后才在原地显示搜索结果。
+- `public/app.js`：新增 `homeActionsHtml()`；`renderItems()` 默认首页直接渲染动作区并 return（不请求 `/api/items`）；移除旧首页列表/「共 N 件」标题/空库 `#empty-add` 分支；`#home-add` → `openAdd()`，`#home-locations` → `switchTab('locations', { clearSearch: true })`；`updateAddBtn()` 默认首页隐藏 FAB + `body.no-fab`，搜索/筛选结果恢复 FAB；各渲染出口同步状态。
+- `public/index.html`：新增 `.home-actions/.home-action*` 样式；`.search-wrap .search` 高 52px（不影响弹层内 `.search`）；`body.no-fab` 底部留白；初始 placeholder 更新。
+- 文档/截图：README、REPORT 追加第 11 块；重出 `01-home.png`、`03-search.png`。
+
+### 证据
+
+```
+node --check public/app.js → 通过
+Playwright 390/360/320：默认首页 2 个动作按钮、无列表/无空态/无 FAB/无溢出；按钮高 116px（宽 173/158/138）
+对比度：记一件标题 5.17 / 副标题 4.75；存放位置标题 16.37 / 副标题 7.56（AA）
+空库：默认同三入口；建房间 → 位置筛选 → 看全部回三入口；记一件保存 → 搜索可得；无结果 → 清除回三入口
+搜索/筛选/位置/标签/回收站/*pageerror* → 0
+```
+
+### 未验证 / 已知
+
+- 无「全部物品」浏览入口；未定位置且无标签物品只能搜索。
+- 首页不再有旧空库引导；空库与有数据默认首页外观一致。

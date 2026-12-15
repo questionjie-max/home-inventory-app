@@ -589,11 +589,33 @@ function clearAllScope() {
   renderItems().catch(toastErr);
 }
 
+function homeActionsHtml() {
+  return `<div class="home-actions" role="group" aria-label="常用操作">
+    <button class="home-action home-action-add" id="home-add" type="button">
+      <span class="home-action-ic" aria-hidden="true">${icon('plus', 22)}</span>
+      <span class="home-action-title">记一件</span>
+      <span class="home-action-desc">存东西 · 拍照选位置</span>
+    </button>
+    <button class="home-action home-action-loc" id="home-locations" type="button">
+      <span class="home-action-ic" aria-hidden="true">${icon('map-pin', 22)}</span>
+      <span class="home-action-title">存放位置</span>
+      <span class="home-action-desc">按房间、柜子找</span>
+    </button>
+  </div>`;
+}
+
 async function renderItems(token = ++renderSeq) {
-  searchEl.placeholder = currentTab === 'trash' ? '在回收站里搜…' : '搜一下：电钻、钥匙、护照…';
+  searchEl.placeholder = currentTab === 'trash' ? '在回收站里搜…' : '找东西它在哪？';
   const q = searchEl.value.trim();
   if (currentTab === 'trash' && activeFilter) activeFilter = null;
   if (q && currentTab === 'items') activeFilter = null;
+  const filter = q ? null : activeFilter;
+  if (currentTab === 'items' && !q && !filter) {
+    main.innerHTML = homeActionsHtml();
+    bindListEvents([]);
+    updateAddBtn();
+    return;
+  }
   const params = new URLSearchParams();
   if (q) params.set('q', q);
   if (currentTab !== 'trash' && !q && activeFilter) {
@@ -605,7 +627,6 @@ async function renderItems(token = ++renderSeq) {
   if (token !== renderSeq) return;
 
   const isTrash = currentTab === 'trash';
-  const filter = q ? null : activeFilter;
   let title;
   if (isTrash) title = q ? `回收站里搜到 ${items.length} 件` : '回收站 · 点开可恢复';
   else if (q) title = `搜到 ${items.length} 件`;
@@ -652,16 +673,10 @@ async function renderItems(token = ++renderSeq) {
         desc: '换个位置看看，或者先记一件放进来。',
         actions: `<button class="btn btn-ghost" id="empty-clear-filter" type="button">看全部</button>`,
       });
-    } else {
-      empty = emptyHtml({
-        iconName: 'package',
-        title: '还没有记录',
-        desc: '把家里东西的位置记下来，下次一搜就知道在哪。',
-        actions: `<button class="btn btn-primary" id="empty-add" type="button">${icon('plus', 18)}记一件</button>`,
-      });
     }
     main.innerHTML = head + empty;
     bindListEvents(items);
+    updateAddBtn();
     return;
   }
 
@@ -680,15 +695,17 @@ async function renderItems(token = ++renderSeq) {
       </button>`).join('') +
     '</div>';
   bindListEvents(items);
+  updateAddBtn();
 }
 
 function bindListEvents(items) {
   const tokens = main.querySelectorAll('[data-item]');
   tokens.forEach((el) => el.addEventListener('click', () => {
-    const item = items.find((i) => String(i.id) === el.dataset.item);
     openItemDetail(Number(el.dataset.item), { back: null });
   }));
   const on = (sel, ev, fn) => { const el = main.querySelector(sel); if (el) el.addEventListener(ev, fn); };
+  on('#home-add', 'click', () => openAdd());
+  on('#home-locations', 'click', () => switchTab('locations', { clearSearch: true }));
   on('#back-more', 'click', backToMore);
   on('#clear-scope', 'click', clearAllScope);
   on('#empty-clear-q', 'click', clearSearch);
@@ -696,7 +713,6 @@ function bindListEvents(items) {
   const onClearFilter = () => { activeFilter = null; updateUrl(); renderItems().catch(toastErr); };
   on('#empty-clear-filter', 'click', onClearFilter);
   main.querySelectorAll('[data-clear-filter]').forEach((el) => el.addEventListener('click', onClearFilter));
-  on('#empty-add', 'click', () => openAdd());
   on('#empty-record', 'click', () => openAdd({ name: searchEl.value.trim() }));
 }
 
@@ -1129,9 +1145,11 @@ function syncTabs() {
 }
 
 function updateAddBtn() {
-  const hide = ['trash', 'graph', 'more', 'stats'].includes(currentTab);
+  const onHome = currentTab === 'items' && !searchEl.value.trim() && !activeFilter;
+  const hide = onHome || ['trash', 'graph', 'more', 'stats'].includes(currentTab);
   const btn = $('#btn-add');
   if (btn) btn.style.display = hide ? 'none' : '';
+  document.body.classList.toggle('no-fab', hide);
 }
 
 function switchTab(tab, { push = true, clearSearch = false } = {}) {

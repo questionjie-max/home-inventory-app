@@ -28,6 +28,7 @@
     margin: 0; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
     font-size: var(--fs-body); background: var(--c-bg); color: var(--c-text); padding-bottom: 112px;
   }
+  body.no-fab { padding-bottom: calc(24px + env(safe-area-inset-bottom)); }
   button, input, select, textarea { font-family: inherit; }
   button { color: inherit; }
   .ic { display: inline-block; vertical-align: -0.15em; flex: 0 0 auto; }
@@ -70,6 +71,7 @@
     background: var(--c-surface-2); color: var(--c-text);
   }
   .search::placeholder { color: var(--c-text-3); }
+  .search-wrap .search { height: 52px; }
   .search:focus { border-color: var(--c-primary); background: #fff; box-shadow: 0 0 0 3px rgba(37, 99, 235, .12); }
   .search.plain { padding-left: 14px; background: #fff; }
   .tabs {
@@ -108,6 +110,26 @@
     align-items: center; gap: 4px;
   }
   .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .home-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 2px 0 0; }
+  .home-action {
+    min-height: 112px; padding: 14px 12px; border-radius: var(--r-lg); border: 1.5px solid transparent;
+    display: flex; flex-direction: column; align-items: flex-start; text-align: left; gap: 2px;
+    cursor: pointer; touch-action: manipulation; box-shadow: var(--sh-1);
+  }
+  .home-action-ic {
+    width: 36px; height: 36px; border-radius: 12px; display: inline-flex; align-items: center;
+    justify-content: center; flex: 0 0 auto; margin-bottom: 6px;
+  }
+  .home-action-title { font-size: 18px; font-weight: 700; line-height: 1.25; letter-spacing: .01em; }
+  .home-action-desc { font-size: 12px; line-height: 1.45; font-weight: 500; overflow-wrap: anywhere; }
+  .home-action-add { background: var(--c-primary); color: #fff; box-shadow: 0 6px 16px rgba(37, 99, 235, .22); }
+  .home-action-add .home-action-ic { background: rgba(255, 255, 255, .18); color: #fff; }
+  .home-action-add .home-action-desc { color: #eff6ff; }
+  .home-action-add:active { background: var(--c-primary-ink); }
+  .home-action-loc { background: var(--c-surface); color: var(--c-text); border-color: var(--c-primary-line); }
+  .home-action-loc .home-action-ic { background: var(--c-primary-weak); color: var(--c-primary-ink); }
+  .home-action-loc .home-action-desc { color: var(--c-text-2); }
+  .home-action-loc:active { background: var(--c-surface-2); }
   .card {
     background: var(--c-surface); border-radius: var(--r-lg); overflow: hidden; cursor: pointer;
     box-shadow: var(--sh-1); border: none; text-align: left; padding: 0; position: relative;
@@ -615,7 +637,7 @@
   <div class="search-wrap">
     <label class="sr-only" for="search">搜索物品</label>
     <span class="search-ic" aria-hidden="true"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span>
-    <input id="search" class="search" type="search" placeholder="搜一下：电钻、钥匙、护照…" autocomplete="off">
+    <input id="search" class="search" type="search" placeholder="找东西它在哪？" autocomplete="off">
   </div>
   <nav class="tabs" id="tabs" aria-label="主要导航">
     <button class="tab active" id="tab-items" aria-current="page">找东西</button>
