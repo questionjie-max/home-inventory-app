@@ -188,21 +188,7 @@
     display: flex; align-items: center; justify-content: center;
   }
 
-  /* v0.2 位置：卡片、缩略图、选择器 */
-  .loc-card {
-    background: var(--c-surface); border-radius: var(--r-lg); margin-bottom: 12px; overflow: hidden;
-    box-shadow: var(--sh-1);
-  }
-  .loc-head { display: flex; align-items: center; gap: 6px; padding: 12px 12px 12px 12px; }
-  .loc-main {
-    display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0;
-    background: none; border: none; padding: 0; cursor: pointer; text-align: left;
-  }
-  .loc-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
-  .loc-name {
-    font-size: var(--fs-title); font-weight: 600; color: var(--c-text);
-    overflow-wrap: anywhere; word-break: break-word;
-  }
+  /* v0.2 位置：缩略图、选择器 */
   .loc-sub {
     font-size: var(--fs-sm); color: var(--c-text-3); margin-top: 3px;
     overflow-wrap: anywhere; word-break: break-word;
@@ -211,26 +197,6 @@
     width: 56px; height: 56px; border-radius: var(--r-md); object-fit: cover; flex: 0 0 auto;
     background: var(--c-surface-2); display: flex; align-items: center; justify-content: center;
     color: var(--c-text-3);
-  }
-  .loc-child { display: flex; align-items: center; gap: 6px; padding: 10px 12px 10px 24px; border-top: 1px solid var(--c-line); }
-  .loc-child .loc-thumb { width: 44px; height: 44px; border-radius: 10px; }
-  .loc-child .loc-name { font-size: 16px; }
-  .loc-foot { border-top: 1px solid var(--c-line); padding: 4px 12px; }
-  .loc-add-child {
-    width: 100%; min-height: 44px; padding: 8px 12px 8px 36px; border: none; background: none;
-    color: var(--c-primary-ink); font-size: 14px; cursor: pointer; text-align: left;
-    display: flex; align-items: center; gap: 6px;
-  }
-  .icon-btn {
-    background: var(--c-surface-2); border: none; border-radius: 10px; width: 44px; height: 44px;
-    display: inline-flex; align-items: center; justify-content: center; color: var(--c-text-2);
-    cursor: pointer; flex: 0 0 auto;
-  }
-  .icon-btn:active { background: #e4e8ee; color: var(--c-primary-ink); }
-  .add-loc-btn {
-    width: 100%; min-height: 48px; padding: 12px 16px; font-size: 15px; border: 1.5px dashed var(--c-line-strong);
-    border-radius: var(--r-lg); background: none; color: var(--c-primary-ink); cursor: pointer;
-    display: flex; align-items: center; justify-content: center; gap: 6px;
   }
   .pick-list { margin: 0 -4px 10px; padding: 0 4px; }
   .pick-item {
@@ -308,6 +274,30 @@
     width: 36px; height: 36px; border-radius: 9px; background: var(--c-surface-2); color: var(--c-text-3);
     display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
   }
+  /* 存放位置页：与选择位置一致的分栏下钻 */
+  main.loc-tab-main { padding: 0; max-width: none; }
+  .loc-page { max-width: 672px; margin: 0 auto; background: var(--c-surface); }
+  .loc-browser {
+    display: grid; grid-template-columns: minmax(0, 1fr);
+    height: clamp(320px, calc(100dvh - 290px), 600px); overflow: hidden; background: var(--c-surface);
+  }
+  .loc-browser.two { grid-template-columns: minmax(128px, 40%) minmax(0, 1fr); }
+  .loc-browser .finder-head { min-height: 48px; padding: 2px 6px 2px 12px; }
+  .loc-room-head b { flex: 0 1 auto; min-width: 0; }
+  .loc-head-count { flex: 0 0 auto; color: var(--c-text-3); font-weight: 500; }
+  .loc-edit-btn {
+    margin-left: auto; width: 44px; height: 44px; border: none; border-radius: 9px;
+    background: var(--c-surface-2); color: var(--c-text-2); display: inline-flex;
+    align-items: center; justify-content: center; cursor: pointer; flex: 0 0 auto;
+  }
+  .loc-edit-btn:active { background: #e4e8ee; color: var(--c-primary-ink); }
+  .loc-item { display: flex; align-items: center; gap: 2px; }
+  .loc-item .finder-row { flex: 1; min-width: 0; padding-right: 4px; }
+  .loc-item .loc-edit-btn { margin-right: 6px; }
+  .loc-browser .finder-list { padding: 6px 0 10px; }
+  .loc-browser .finder-opt .loc-thumb { width: 30px; height: 30px; border-radius: 8px; }
+  .loc-browser .finder-opt .loc-thumb .ic { width: 17px; height: 17px; }
+  .loc-browser .finder-action { flex: 0 0 auto; }
   .pick-row {
     display: flex; align-items: center; gap: 12px; width: 100%; min-height: 60px; padding: 8px 12px;
     background: var(--c-surface); border: 1.5px solid var(--c-line-strong); border-radius: 14px;

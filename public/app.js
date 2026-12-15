@@ -11,6 +11,7 @@ let currentTab = 'items';
 let activeFilter = null; // { type:'location'|'tag', id, label }
 let graphCtl = null;
 let graphView = 'links'; // links = 物品与物品；storage = 存放空间与物品
+let locBrowseRoomId = null; // 存放位置页当前展开的房间
 
 // 弹层 / 历史 / 请求状态
 let sheetOpen = false;
@@ -785,68 +786,128 @@ function bindListEvents(items) {
 /* ---------------- 位置页 ---------------- */
 function renderLocations() {
   const rooms = locations.filter((l) => !l.parent_id);
+  const afterNewRoom = (id) => {
+    closeSheetProgrammatic();
+    const loc = locById(id);
+    locBrowseRoomId = loc && loc.parent_id ? loc.parent_id : id;
+    render().catch(toastErr);
+  };
   if (!rooms.length) {
+    locBrowseRoomId = null;
     main.innerHTML = emptyHtml({
       iconName: 'door-open',
       title: '还没有位置',
       desc: '先建一个房间，比如「卧室」「阳台」，以后东西就能按房间找了。',
       actions: `<button class="btn btn-primary" id="empty-add-room" type="button">${icon('plus', 18)}建一个房间</button>`,
     });
-    $('#empty-add-room').addEventListener('click', () => openLocationForm({ parentId: null }));
+    $('#empty-add-room').addEventListener('click', () => openLocationForm({ parentId: null, onDone: afterNewRoom }));
     return;
   }
-  main.innerHTML =
-    `<div class="section-title">${icon('map-pin', 16)}点一个位置，看里面有什么</div>` +
-    rooms.map((room) => {
-      const children = locations.filter((l) => l.parent_id === room.id);
-      const editBtn = (loc) => `<button class="icon-btn" type="button" data-edit-loc="${loc.id}" title="编辑位置「${esc(loc.name)}」" aria-label="编辑位置「${esc(loc.name)}」">${icon('pencil', 18)}</button>`;
-      return `
-      <div class="loc-card">
-        <div class="loc-head">
-          <button class="loc-main" type="button" data-loc="${room.id}">
-            ${locThumb(room)}
-            <span class="loc-text">
-              <span class="loc-name">${esc(room.name)}</span>
-              <span class="loc-sub">${room.item_count} 件${room.note ? ' · ' + esc(room.note) : ''}</span>
-            </span>
-          </button>
-          ${editBtn(room)}
-        </div>
-        ${children.map((child) => `
-        <div class="loc-child">
-          <button class="loc-main" type="button" data-loc="${child.id}">
-            ${locThumb(child)}
-            <span class="loc-text">
-              <span class="loc-name">${esc(child.name)}</span>
-              <span class="loc-sub">${child.item_count} 件${child.note ? ' · ' + esc(child.note) : ''}</span>
-            </span>
-          </button>
-          ${editBtn(child)}
-        </div>`).join('')}
-        <div class="loc-foot">
-          <button class="loc-add-child" type="button" data-add-child="${room.id}">${icon('plus', 16)}加柜子 / 抽屉 / 箱子</button>
-        </div>
-      </div>`;
-    }).join('') +
-    `<button class="add-loc-btn" id="add-room" type="button">${icon('plus', 18)}建一个房间</button>`;
-  main.querySelectorAll('[data-loc]').forEach((el) => el.addEventListener('click', () => {
-    const loc = locById(el.dataset.loc);
+  if (locBrowseRoomId != null && !rooms.some((r) => String(r.id) === String(locBrowseRoomId))) locBrowseRoomId = null;
+  main.classList.add('loc-tab-main');
+  const selectedRoom = locBrowseRoomId == null ? null : rooms.find((r) => String(r.id) === String(locBrowseRoomId));
+  const editBtn = (loc) => `<button class="loc-edit-btn" type="button" data-edit-loc="${loc.id}" title="编辑位置「${esc(loc.name)}」" aria-label="编辑位置「${esc(loc.name)}」">${icon('pencil', 16)}</button>`;
+  const pickLoc = (id) => {
+    const loc = locById(id);
     if (!loc) return;
     searchEl.value = '';
     activeFilter = { type: 'location', id: Number(loc.id), label: loc.path || loc.name };
     switchTab('items');
-  }));
-  main.querySelectorAll('[data-edit-loc]').forEach((el) => el.addEventListener('click', (e) => {
-    e.stopPropagation();
-    const loc = locById(el.dataset.editLoc);
-    if (loc) openLocationForm({ location: loc });
-  }));
-  main.querySelectorAll('[data-add-child]').forEach((el) => el.addEventListener('click', (e) => {
-    e.stopPropagation();
-    openLocationForm({ parentId: Number(el.dataset.addChild) });
-  }));
-  const addBtn = $('#add-room');
-  if (addBtn) addBtn.addEventListener('click', () => openLocationForm({ parentId: null }));
+  };
+
+  const roomRow = (room) => {
+    const on = String(room.id) === String(locBrowseRoomId);
+    return `<button class="finder-row finder-room${on ? ' on' : ''}" type="button" data-room="${room.id}" aria-pressed="${on ? 'true' : 'false'}"${on ? ' aria-controls="loc-right"' : ''}>
+        ${locThumb(room)}
+        <span class="finder-name">${esc(room.name)}</span>
+        <span class="finder-chev" aria-hidden="true">${icon('chevron-right', 16)}</span>
+      </button>`;
+  };
+
+  const rightHtml = (room) => {
+    const children = locations.filter((l) => l.parent_id === room.id);
+    return `<div class="finder-head loc-room-head">
+        <b>${esc(room.name)}</b><span class="loc-head-count">${room.item_count} 件</span>
+        ${editBtn(room)}
+      </div>
+      <div class="finder-list">
+        ${children.map((child) => `
+          <div class="loc-item">
+            <button class="finder-row finder-opt" type="button" data-loc="${child.id}" aria-label="查看「${esc(room.name)} › ${esc(child.name)}」里的物品">
+              ${locThumb(child)}
+              <span class="finder-text"><span>${esc(child.name)}</span><span class="finder-sub">${child.item_count} 件${child.note ? ' · ' + esc(child.note) : ''}</span></span>
+              <span class="finder-chev" aria-hidden="true">${icon('chevron-right', 16)}</span>
+            </button>
+            ${editBtn(child)}
+          </div>`).join('')}
+        ${children.length ? '' : '<div class="finder-empty">这个房间还没有柜子或抽屉。</div>'}
+        <button class="finder-row finder-opt" type="button" data-loc="${room.id}" aria-label="查看「${esc(room.name)}」里的全部物品">
+          <span class="finder-ic" aria-hidden="true">${icon('door-open', 18)}</span>
+          <span class="finder-text"><span>整个房间</span><span class="finder-sub">看全部 ${room.item_count} 件${room.note ? ' · ' + esc(room.note) : ''}</span></span>
+          <span class="finder-chev" aria-hidden="true">${icon('chevron-right', 16)}</span>
+        </button>
+        <button class="finder-action" type="button" data-add-child="${room.id}">${icon('plus', 16)}加柜子 / 抽屉</button>
+      </div>`;
+  };
+
+  main.innerHTML = `<div class="loc-page">
+      <div class="loc-browser${selectedRoom ? ' two' : ''}" id="loc-browser">
+        <div class="finder-col finder-left" role="region" aria-label="房间">
+          <div class="finder-head">房间</div>
+          <div class="finder-list">
+            ${rooms.map(roomRow).join('')}
+          </div>
+          <button class="finder-action" id="add-room" type="button">${icon('plus', 16)}新房间</button>
+        </div>
+        <div class="finder-col finder-right" id="loc-right" role="region" aria-label="房间里的位置"${selectedRoom ? '' : ' hidden'}>
+          ${selectedRoom ? rightHtml(selectedRoom) : ''}
+        </div>
+      </div>
+    </div>`;
+
+  const browser = $('#loc-browser');
+  const leftCol = browser.querySelector('.finder-left');
+  leftCol.addEventListener('click', (e) => {
+    const addBtn = e.target.closest('#add-room');
+    if (addBtn) {
+      openLocationForm({ parentId: null, onDone: afterNewRoom });
+      return;
+    }
+    const roomEl = e.target.closest('.finder-room');
+    if (!roomEl) return;
+    const id = Number(roomEl.dataset.room);
+    if (String(id) === String(locBrowseRoomId)) return;
+    const room = rooms.find((r) => String(r.id) === String(id));
+    if (!room) return;
+    locBrowseRoomId = id;
+    browser.classList.add('two');
+    browser.querySelectorAll('.finder-room').forEach((b) => {
+      const on = String(b.dataset.room) === String(locBrowseRoomId);
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      if (on) b.setAttribute('aria-controls', 'loc-right'); else b.removeAttribute('aria-controls');
+    });
+    const right = $('#loc-right');
+    if (right) {
+      right.hidden = false;
+      right.innerHTML = rightHtml(room);
+      const list = right.querySelector('.finder-list');
+      if (list) list.scrollTop = 0;
+    }
+  });
+
+  $('#loc-right').addEventListener('click', (e) => {
+    const locEl = e.target.closest('[data-loc]');
+    if (locEl) { pickLoc(locEl.dataset.loc); return; }
+    const editEl = e.target.closest('[data-edit-loc]');
+    if (editEl) {
+      const loc = locById(editEl.dataset.editLoc);
+      if (loc) openLocationForm({ location: loc });
+      return;
+    }
+    const addEl = e.target.closest('[data-add-child]');
+    if (addEl) openLocationForm({ parentId: Number(addEl.dataset.addChild) });
+  });
 }
 
 /* ---------------- 更多页 ---------------- */
@@ -1260,6 +1321,7 @@ function bindTabClicks() {
 async function render() {
   const token = ++renderSeq;
   setBusy(true);
+  main.classList.remove('loc-tab-main');
   if (currentTab !== 'graph') stopGraph();
   main.setAttribute('aria-busy', 'true');
   try {

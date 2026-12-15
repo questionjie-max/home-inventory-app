@@ -477,3 +477,30 @@ empty_picker.py（空库位置选择）→ 6 PASS / 0 FAIL
 
 - 单栏初始态房间少时下方留白较多。
 - 320px 下较长名称换行/省略，未做额外缩写。
+
+
+---
+
+## 第 14 块：存放位置页改为同款分栏浏览（2026-12-15）
+
+状态：**完成**
+
+### 改动
+
+- `public/app.js`：`renderLocations()` 重写为 Finder 式分栏（左栏房间 + 新房间，右栏子位置 / 整个房间 / 加子位置 / 编辑）；新增 `locBrowseRoomId` 保留当前房间；`render()` 进入其他页签时移除 `loc-tab-main`。
+- `public/index.html`：新增 `main.loc-tab-main`、`.loc-page`、`.loc-browser`、`.loc-edit-btn`、`.loc-item`、`.loc-room-head` 等样式；删除旧 `.loc-card / .loc-head / .loc-main / .loc-child / .loc-foot / .loc-add-child / .add-loc-btn / .icon-btn` 等不再使用的样式。
+- 文档/截图：重新生成 `screenshots/07-locations.png`；README、REPORT、LEDGER 更新。
+
+### 证据
+
+```
+locations_finder.py（390×844 + 360/320 + 空库）→ 48 PASS / 0 FAIL / 0 pageerror
+home_new.py（390/360/320）→ 全过
+home_new2.py（空库 + 首页流程）→ 全过
+home_regress.py（首页/搜索/回收站/深链/触控/无溢出）→ 全过
+```
+
+### 未验证 / 已知
+
+- 房间少时单栏/双栏下方留白较多。
+- 选中房间状态不跨刷新持久化。
