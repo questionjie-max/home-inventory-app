@@ -6,11 +6,11 @@
 <meta name="theme-color" content="#f4f3ef">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
-<meta name="apple-mobile-web-app-title" content="放哪儿了">
+<meta name="apple-mobile-web-app-title" content="必忘">
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" type="image/svg+xml" href="/icon.svg">
 <link rel="apple-touch-icon" sizes="180x180" href="/icons/icon-180.png">
-<title>放哪儿了</title>
+<title>必忘 · 你的生活小管家</title>
 <style>
   /* =========================================================
      设计 Token（参考 Apple HIG 与 Meta Astryx 的可读性/角色层级原则）
@@ -92,15 +92,20 @@
     border-bottom: 1px solid rgba(60, 60, 67, .08);
   }
   .brand-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 10px; }
+  .brand-row .brand { flex: 1 1 auto; }
+  .brand-row .user-chip { flex: 0 0 auto; }
   h1.brand {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    margin: 0;
-    min-width: 0;
-    font-size: var(--fs-heading);
-    font-weight: var(--fw-bold);
-    line-height: var(--lh-heading);
+    display: flex; align-items: center; gap: 8px; margin: 0; min-width: 0;
+  }
+  .brand-name {
+    color: var(--c-text); white-space: nowrap;
+    font-size: var(--fs-heading); font-weight: var(--fw-bold);
+    line-height: var(--lh-heading); letter-spacing: var(--ls-tight);
+  }
+  .brand-divider { width: 1px; height: 12px; background: var(--c-line-strong); flex: 0 0 auto; }
+  .brand-slogan {
+    color: var(--c-text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+    font-size: var(--fs-caption); font-weight: var(--fw-regular); line-height: var(--lh-heading);
   }
   .brand-icon {
     width: 32px; height: 32px; border-radius: 10px;
@@ -446,10 +451,20 @@
   body.auth-locked { padding-bottom: calc(24px + env(safe-area-inset-bottom)); }
   body.auth-locked header, body.auth-locked #btn-add { display: none; }
   .auth-page { max-width: 420px; margin: 0 auto; padding: 16px 0 32px; }
-  .auth-brand { display: flex; align-items: center; gap: 10px; margin: 4px 0 8px; font-size: var(--fs-title); font-weight: var(--fw-bold); line-height: var(--lh-heading); letter-spacing: var(--ls-tight); }
-  .auth-lead { color: var(--c-text-2); margin: 0 0 20px; font-size: var(--fs-body); font-weight: var(--fw-regular); line-height: var(--lh-relaxed); }
+  .auth-brand {
+    display: flex; align-items: center; gap: 10px; margin: 4px 0 8px; min-width: 0;
+  }
+  .auth-brand .brand-icon { width: 36px; height: 36px; border-radius: 11px; }
+  .auth-brand .brand-icon .ic { width: 20px; height: 20px; }
+  .auth-brand .brand-name {
+    color: var(--c-text); white-space: nowrap;
+    font-size: var(--fs-title); font-weight: var(--fw-bold);
+    line-height: var(--lh-heading); letter-spacing: var(--ls-tight);
+  }
+  .auth-brand .brand-divider { height: 14px; }
+  .auth-brand .brand-slogan { color: var(--c-text-3); font-size: var(--fs-footnote); }
   .auth-card {
-    background: var(--c-surface); border: 1px solid var(--c-line); border-radius: 22px;
+    background: var(--c-surface); border: 1px solid var(--c-line); border-radius: var(--r-xl);
     padding: 20px 18px; box-shadow: var(--sh-2);
   }
   .auth-card h2 { margin: 0 0 6px; font-size: var(--fs-heading); font-weight: var(--fw-bold); line-height: var(--lh-heading); letter-spacing: var(--ls-tight); }
@@ -1451,7 +1466,9 @@
   <div class="brand-row">
     <h1 class="brand">
       <span class="brand-icon" aria-hidden="true"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
-      放哪儿了
+      <span class="brand-name">必忘</span>
+      <span class="brand-divider" aria-hidden="true"></span>
+      <span class="brand-slogan">你的生活小管家</span>
     </h1>
     <button class="user-chip" id="user-chip" type="button" hidden aria-label="账号与成员">
       <span class="user-avatar" id="user-avatar" aria-hidden="true"></span>

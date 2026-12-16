@@ -1,6 +1,6 @@
 'use strict';
 /*
- * 放哪儿了 —— 极简家庭物品位置管理
+ * 必忘 —— 你的生活小管家（极简家庭物品位置管理）
  * 单文件服务：Node 内置 http + node:sqlite，零第三方依赖。
  * 数据目录（DATA_DIR）：app.db（SQLite）+ photos/（照片）
  */
@@ -595,7 +595,7 @@ function exportZip() {
   const itemLinks = db.prepare('SELECT * FROM item_links ORDER BY item_id, linked_item_id').all();
   const events = db.prepare('SELECT * FROM events ORDER BY id').all();
   const meta = {
-    app: '放哪儿了',
+    app: '必忘',
     version: '0.2.0',
     exported_at: new Date().toISOString(),
     counts: {
@@ -1387,6 +1387,6 @@ const server = http.createServer((req, res) => reqContext.run({ userId: null }, 
 }));
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[boot] 放哪儿了 listening on http://0.0.0.0:${PORT}  data=${DATA_DIR}` +
+  console.log(`[boot] 必忘 listening on http://0.0.0.0:${PORT}  data=${DATA_DIR}` +
     (APP_PASSWORD ? '  (家庭密码已开启)' : '  (免密，局域网模式)'));
 });

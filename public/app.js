@@ -2148,7 +2148,7 @@ function openDetailEdit(item, opts = {}) {
 
 /* ---------------- 家庭账号：建家 / 登录 / 成员管理 ---------------- */
 function authBrandHtml() {
-  return `<div class="auth-brand"><span class="brand-icon" aria-hidden="true">${icon('house', 18)}</span>放哪儿了</div>`;
+  return `<div class="auth-brand"><span class="brand-icon" aria-hidden="true">${icon('house', 18)}</span><span class="brand-name">必忘</span><span class="brand-divider" aria-hidden="true"></span><span class="brand-slogan">你的生活小管家</span></div>`;
 }
 
 function permissionSummary(u) {

@@ -1,1 +1,1 @@
-{"description":"放哪儿了 —— 个人家庭存储仓库（单容器、SQLite、零依赖）","engines":{"node":">=22.5"},"name":"home-inventory-app","private":true,"scripts":{"start":"node server.js"},"version":"0.2.0"}
+{"description":"必忘 —— 你的生活小管家（单容器、SQLite、零依赖）","engines":{"node":">=22.5"},"name":"home-inventory-app","private":true,"scripts":{"start":"node server.js"},"version":"0.2.0"}

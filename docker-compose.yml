@@ -1,4 +1,4 @@
-# 「放哪儿了」极简家庭物品位置管理
+# 「必忘」极简家庭物品位置管理（slogan：你的生活小管家）
 # 绿联 UGOS Pro 部署：Docker > 项目 > 创建，把本文件内容粘贴进去即可。
 # 前提：源码已上传到 NAS（与本 compose 同目录），首次启动会在 NAS 上构建镜像。
 # 若改用 GHCR 预构建镜像，把 build 一行删掉、image 换成 ghcr.io/<你的账号>/home-inventory-app:latest
