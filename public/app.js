@@ -976,29 +976,34 @@ async function renderMore(token = ++renderSeq) {
   try { const s = await api('/api/stats'); trashCount = s.trash_count; } catch {}
   if (token !== renderSeq) return;
   main.innerHTML = `
-    <div class="section-title">更多</div>
+    <div class="page-head"><h2 class="page-title">更多</h2></div>
+    <div class="group-title">工具</div>
     <div class="more-list">
       <button class="more-row" type="button" id="more-graph">
-        <span class="more-ic">${icon('network', 22)}</span>
-        <span class="more-text"><b>关系图</b><span>看物品和位置怎么连在一起</span></span>
+        <span class="more-ic">${icon('network', 20)}</span>
+        <span class="more-text"><b>关系图</b><span>看物品之间、物品和位置怎么连在一起</span></span>
         <span class="more-chev">${icon('chevron-right', 18)}</span>
       </button>
-      ${isAdmin() ? `<button class="more-row" type="button" id="more-members">
-        <span class="more-ic">${icon('house', 22)}</span>
-        <span class="more-text"><b>家庭成员</b><span>添加成员，设置密码和使用权限</span></span>
-        <span class="more-chev">${icon('chevron-right', 18)}</span>
-      </button>` : ''}
       <button class="more-row" type="button" id="more-trash">
-        <span class="more-ic">${icon('trash-2', 22)}</span>
+        <span class="more-ic tone-orange">${icon('trash-2', 20)}</span>
         <span class="more-text"><b>回收站</b><span>删掉的东西可恢复${trashCount != null ? ` · ${trashCount} 件` : ''}</span></span>
         <span class="more-chev">${icon('chevron-right', 18)}</span>
       </button>
-      ${isAdmin() ? `<a class="more-row" href="/api/export">
-        <span class="more-ic">${icon('download', 22)}</span>
+    </div>
+    ${isAdmin() ? `
+    <div class="group-title">家庭与数据</div>
+    <div class="more-list">
+      <button class="more-row" type="button" id="more-members">
+        <span class="more-ic tone-green">${icon('house', 20)}</span>
+        <span class="more-text"><b>家庭成员</b><span>添加成员，设置密码和使用权限</span></span>
+        <span class="more-chev">${icon('chevron-right', 18)}</span>
+      </button>
+      <a class="more-row" href="/api/export">
+        <span class="more-ic tone-purple">${icon('download', 20)}</span>
         <span class="more-text"><b>导出备份（ZIP）</b><span>下载数据库与全部照片</span></span>
         <span class="more-chev">${icon('chevron-right', 18)}</span>
-      </a>` : ''}
-    </div>`;
+      </a>
+    </div>` : ''}`;
   $('#more-graph').addEventListener('click', () => switchTab('graph'));
   $('#more-trash').addEventListener('click', () => switchTab('trash'));
   const moreMembers = $('#more-members');
@@ -1033,6 +1038,7 @@ async function renderGraphPage(view = graphView, showAll = false, token = ++rend
   main.setAttribute('aria-busy', 'true');
   const header = `
     <button class="back-row" id="back-more" type="button">${icon('arrow-left', 18)}更多</button>
+    <div class="page-head graph-head"><h2 class="page-title">关系图</h2></div>
     <div class="graph-view" role="group" aria-label="关系图类型">
       <button class="graph-view-btn${graphView === 'links' ? ' active' : ''}" type="button"
         data-graph-view="links" aria-pressed="${graphView === 'links'}">${icon('link-2', 18)}物品关联</button>
@@ -1195,6 +1201,7 @@ async function renderStats(token = ++renderSeq) {
       <div class="stat-label">${label}</div>
     </div>`;
   main.innerHTML = `
+    <div class="page-head"><h2 class="page-title">统计</h2></div>
     <div class="stat-grid">
       ${tile(s.item_count, '物品', 'package')}
       ${tile(s.location_count, '位置', 'map-pin')}
@@ -1211,28 +1218,32 @@ async function renderStats(token = ++renderSeq) {
     </div>
 
     <div class="section-title">${icon('map-pin', 16)}按房间分布</div>
-    ${barsHtml(s.by_room)}
+    <div class="group-card bars-card">${barsHtml(s.by_room)}</div>
 
     <div class="section-title">${icon('tags', 16)}按标签分布</div>
-    ${barsHtml(s.by_tag)}
+    <div class="group-card bars-card">${barsHtml(s.by_tag)}</div>
 
     <div class="section-title">${icon('clock', 16)}久未确认（${unused.days} 天以上，${unused.items.length} 件）</div>
-    ${unused.items.length ? unused.items.slice(0, 10).map((it) => `
+    ${unused.items.length
+      ? `<div class="group-card">${unused.items.slice(0, 10).map((it) => `
       <button class="unused-row" type="button" data-unused-item="${it.id}">
         <span class="unused-main">
           <span class="unused-name">${esc(it.name)}</span>
           <span class="loc-sub">${esc(it.location_path)}</span>
         </span>
         <span class="unused-days">${it.days_since} 天没确认</span>
-      </button>`).join('') : '<div class="detail-empty">半年内都确认过，挺好</div>'}
+      </button>`).join('')}</div>`
+      : '<div class="detail-empty">半年内都确认过，挺好</div>'}
 
     <div class="section-title">${icon('clock', 16)}最近动态</div>
-    ${events.length ? events.map((e) => `
+    ${events.length
+      ? `<div class="group-card">${events.map((e) => `
       <button class="event-row" type="button" ${e.item_id ? `data-event-item="${e.item_id}"` : ''}>
         <span class="event-ic" aria-hidden="true">${icon(EVENT_ICON[e.type] || 'clock', 16)}</span>
         <span class="event-text">${esc(eventText(e))}</span>
         <span class="event-time">${esc(e.created_at.slice(5, 16))}</span>
-      </button>`).join('') : '<div class="detail-empty">还没有动态</div>'}
+      </button>`).join('')}</div>`
+      : '<div class="detail-empty">还没有动态</div>'}
 
     <div class="linked-row">
       <span>回收站：${s.trash_count} 件</span>
@@ -1249,8 +1260,9 @@ async function renderStats(token = ++renderSeq) {
 
 /* ---------------- 标签页 ---------------- */
 function renderTags() {
+  const tagsHead = `<div class="page-head"><h2 class="page-title">标签</h2><p class="page-sub">按标签找东西，也方便录入时归类</p></div>`;
   if (!allTags.length) {
-    main.innerHTML = emptyHtml({
+    main.innerHTML = tagsHead + emptyHtml({
       iconName: 'tags',
       title: '还没有标签',
       desc: '录入物品时展开「更多信息」就能加，比如「冬衣」「证件」「线材」。',
@@ -1259,8 +1271,8 @@ function renderTags() {
     $('#tags-add').addEventListener('click', () => openAdd({ moreOpen: true }));
     return;
   }
-  main.innerHTML =
-    `<div class="section-title">${icon('tags', 16)}点一个标签，看有哪些东西</div>` +
+  main.innerHTML = tagsHead +
+    `<div class="tag-list">` +
     allTags.map((t) => `
       <div class="tag-row-wrap">
         <button class="tag-row" type="button" data-tag="${t.id}">
@@ -1269,7 +1281,7 @@ function renderTags() {
           <span class="count">${t.item_count} 件</span>
         </button>
         ${canEditItems() ? `<button class="tag-del" type="button" data-del-tag="${t.id}" data-name="${esc(t.name)}" title="删除标签「${esc(t.name)}」" aria-label="删除标签「${esc(t.name)}」">${icon('trash-2', 18)}</button>` : ''}
-      </div>`).join('');
+      </div>`).join('') + `</div>`;
   main.querySelectorAll('[data-tag]').forEach((el) => el.addEventListener('click', () => {
     const tag = allTags.find((t) => String(t.id) === el.dataset.tag);
     if (!tag) return;
@@ -1389,6 +1401,7 @@ async function render() {
   const token = ++renderSeq;
   setBusy(true);
   main.classList.remove('loc-tab-main');
+  searchEl.placeholder = currentTab === 'trash' ? '在回收站里搜…' : '找东西它在哪？';
   if (currentTab !== 'graph') stopGraph();
   main.setAttribute('aria-busy', 'true');
   try {

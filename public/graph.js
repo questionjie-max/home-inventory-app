@@ -5,7 +5,7 @@
  * 支持拖动节点、拖动画布平移、滚轮/双指/按钮缩放、点节点跳转。
  */
 (function () {
-  const COLORS = { item: '#2563eb', room: '#f59e0b', sublocation: '#fbbf24', tag: '#10b981' };
+  const COLORS = { item: '#0b5fe6', room: '#c2740a', sublocation: '#e8a317', tag: '#178a5b' };
   const LABEL_MAX = 9;
 
   function nodeRadius(n) {
@@ -112,22 +112,22 @@
     }
 
     function edgeColor(e) {
-      if (e.type === 'contains') return 'rgba(217,119,6,0.55)';
-      if (e.type === 'stored') return 'rgba(245,158,11,0.3)';
-      if (e.type === 'linked') return 'rgba(100,116,139,0.6)';
+      if (e.type === 'contains') return 'rgba(194,116,10,0.55)';
+      if (e.type === 'stored') return 'rgba(194,116,10,0.28)';
+      if (e.type === 'linked') return 'rgba(98,98,104,0.5)';
       const a = byId.get(e.source);
       const b = byId.get(e.target);
       const kinds = [a.kind, b.kind];
-      if (kinds.includes('tag')) return 'rgba(16,185,129,0.32)';
-      if (kinds.includes('room') || kinds.includes('sublocation')) return 'rgba(245,158,11,0.34)';
-      return 'rgba(100,116,139,0.55)';
+      if (kinds.includes('tag')) return 'rgba(23,138,91,0.32)';
+      if (kinds.includes('room') || kinds.includes('sublocation')) return 'rgba(194,116,10,0.32)';
+      return 'rgba(98,98,104,0.45)';
     }
 
     function draw() {
       const w = W();
       const h = H();
       ctx.clearRect(0, 0, w, h);
-      ctx.fillStyle = '#f6f7f9';
+      ctx.fillStyle = '#f4f3ef';
       ctx.fillRect(0, 0, w, h);
 
       // 边
@@ -161,7 +161,7 @@
         ctx.stroke();
         if (node.status === 'taken_out') {
           ctx.beginPath();
-          ctx.strokeStyle = '#dc2626';
+          ctx.strokeStyle = '#b42318';
           ctx.lineWidth = 2;
           ctx.arc(p.x, p.y, r + 2.5, 0, Math.PI * 2);
           ctx.stroke();
@@ -171,7 +171,7 @@
       // 标签（位置/标签常显；物品按数量与连接数显示）
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
-      ctx.font = '600 10px -apple-system, "PingFang SC", sans-serif';
+      ctx.font = '600 10px -apple-system, "SF Pro Text", "PingFang SC", "HarmonyOS Sans SC", "Noto Sans SC", sans-serif';
       for (const node of nodes) {
         const p = screenPos(node);
         const r = Math.max(2.5, nodeRadius(node) * cam.k);
@@ -181,9 +181,9 @@
         if (isItem && cam.k < 0.7 && node.degree < 2) continue;
         const text = shortLabel(node.label);
         ctx.lineWidth = 3;
-        ctx.strokeStyle = 'rgba(246,247,249,0.95)';
+        ctx.strokeStyle = 'rgba(244,243,239,0.95)';
         ctx.strokeText(text, p.x, p.y + r + 3);
-        ctx.fillStyle = isItem ? '#1e3a8a' : '#374151';
+        ctx.fillStyle = isItem ? '#0a4dc2' : '#45454a';
         ctx.fillText(text, p.x, p.y + r + 3);
       }
     }
