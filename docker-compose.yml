@@ -1,22 +1,28 @@
 # 「必忘」极简家庭物品位置管理（slogan：你的生活小管家）
 # 绿联 UGOS Pro 部署：Docker > 项目 > 创建，把本文件内容粘贴进去即可。
-# 前提：源码已上传到 NAS（与本 compose 同目录），首次启动会在 NAS 上构建镜像。
-# 若改用 GHCR 预构建镜像，把 build 一行删掉、image 换成 ghcr.io/<你的账号>/home-inventory-app:latest
+# 前提：源码已上传到 NAS（与本 compose 同目录），容器挂载该目录直接运行 node server.js。
+# 说明：UGOS 默认 Docker 镜像源 docker.nju.edu.cn 会返回 403，所以这里直接拉取可用镜像源的 node:24-alpine；
+# 如果你的网络能直连 Docker Hub，可把 image 改成 node:24-alpine，或改回 build: . 自行构建（见 Dockerfile）。
 services:
   home-inventory:
-    build: .
-    image: home-inventory-app:latest
+    image: docker.1ms.run/library/node:24-alpine
     container_name: home-inventory
     restart: unless-stopped
+    working_dir: /app
+    command: ["node", "server.js"]
     ports:
       - "18765:18765"
     volumes:
+      # 源码目录（与本 compose 同目录）
+      - ./:/app
       # 数据（SQLite + 照片）存在项目目录下的 data 文件夹，备份就拷它
       - ./data:/data
     environment:
+      - DATA_DIR=/data
+      - PORT=18765
+      - SEED_DEMO=0
       # 可选：首次建家门槛（不是日常登录密码）。
       # 只有还没人“创建你的家”时需要先输入它，防止局域网里别人抢先创建管理员；
       # 建好家之后家人各自用 4-6 位数字密码登录，这个变量不再参与登录。
       # 不设置也可以：局域网内谁先打开谁创建管理员。
       # - APP_PASSWORD=改成你家的门槛密码
-      - SEED_DEMO=0

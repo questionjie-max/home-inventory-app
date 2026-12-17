@@ -75,8 +75,8 @@
 1. 打开 NAS 的 **Docker** 应用（没装的话先在应用中心安装）
 2. 进入 **项目 → 创建**
 3. 项目名填 `home-inventory`，把 `docker-compose.yml` 的内容整段粘贴进去
-4. 确认项目目录指向刚才上传源码的那个文件夹（compose 里的 `build: .` 和 `./data` 都是相对这个目录）
-5. 点部署/启动。第一次会在 NAS 上构建镜像，DH4300 Plus 上大约 1–3 分钟
+4. 确认项目目录指向刚才上传源码的那个文件夹（compose 里的 `./` 和 `./data` 都是相对这个目录）
+5. 点部署/启动。会从镜像源 `docker.1ms.run` 拉取 `node:24-alpine` 并直接运行 `node server.js`，约 1 分钟（不需要在 NAS 上构建镜像）。如果你的网络能直连 Docker Hub，可把 image 改为 `node:24-alpine`，或改回 `build: .` 自行构建
 6. 启动后手机连家里 WiFi，浏览器打开 `http://NAS的局域网IP:18765`，第一次打开按「创建你的家」建好管理员（见下）
 
 > NAS 的局域网 IP 在绿联 App 或路由器后台能看到，建议在路由器里给 NAS 绑一个固定 IP，免得以后地址变了。
