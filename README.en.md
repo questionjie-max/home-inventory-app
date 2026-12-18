@@ -400,16 +400,16 @@ A: Replace the `image: docker.1ms.run/library/node:24-alpine` line with `build: 
   ```
   server.js                # HTTP server + SQLite data layer + API
   public/                  # single-page front-end (index.html / app.js / graph.js / icons)
-  Dockerfile               # optional: build an image from node:24-alpine
+  Dockerfile               # alternative: build an image from node:24-alpine
   docker-compose.yml       # one-command deployment (runs node:24-alpine image directly)
   screenshots/             # UI screenshots
   docs/API.md              # API reference
   docs/LEDGER.md           # development ledger (implementation notes, verification)
-  REPORT.md                # development report (design decisions & reviews)
+  docs/REPORT.md           # development report (design decisions & reviews)
   THIRD_PARTY_NOTICES.md   # third-party notices (Lucide icons, ISC)
   ```
 
-- See the [Chinese README](README.md) for the full-length guides, and [REPORT.md](REPORT.md) / [docs/LEDGER.md](docs/LEDGER.md) for implementation details (in Chinese).
+- See the [Chinese README](README.md) for the full-length guides, and [docs/REPORT.md](docs/REPORT.md) / [docs/LEDGER.md](docs/LEDGER.md) for implementation details (in Chinese).
 
 ---
 

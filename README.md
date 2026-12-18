@@ -406,12 +406,12 @@ A：把 `docker-compose.yml` 里的 `image: docker.1ms.run/library/node:24-alpin
   screenshots/             # 界面截图
   docs/API.md              # API 文档
   docs/LEDGER.md           # 开发台账（实现细节与验证记录）
-  REPORT.md                # 开发报告（设计取舍与评审记录）
+  docs/REPORT.md           # 开发报告（设计取舍与评审记录）
   THIRD_PARTY_NOTICES.md   # 第三方素材许可（Lucide 图标 ISC）
   ```
 
 - **环境变量**见上；**数据目录**默认 `./data`。
-- 更多实现细节与设计取舍见 [REPORT.md](REPORT.md) 和 [docs/LEDGER.md](docs/LEDGER.md)。
+- 更多实现细节与设计取舍见 [docs/REPORT.md](docs/REPORT.md) 和 [docs/LEDGER.md](docs/LEDGER.md)。
 
 ---
 
